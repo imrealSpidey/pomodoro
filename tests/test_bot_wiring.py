@@ -1,0 +1,85 @@
+from types import SimpleNamespace
+from pathlib import Path
+import pytest
+
+from bot import COGS, StudyBot
+from config import Config
+from ui.checkin_view import (
+    CheckInButton,
+    StartLateButton,
+    TaskLateButton,
+    build_checkin_greeting_view,
+    build_night_nudge_view,
+    build_start_late_view,
+    build_task_late_view,
+)
+from ui.planner_view import PlannerView
+from ui.setup_view import (
+    CamRoomConfigView,
+    EditPublicRoomView,
+    HubButton,
+    PublicRoomsConfigView,
+    SetupWizardView,
+    build_pinned_hub_view,
+)
+from ui.timer_view import PomoButton, build_timer_view
+
+
+@pytest.mark.asyncio
+async def test_bot_wiring_commands_and_views(tmp_path: Path):
+    cfg = Config(
+        discord_token="dummy",
+        db_path=tmp_path / "wiring.db",
+        default_timezone="Asia/Kolkata",
+        dev_guild_id=None,
+    )
+    bot = StudyBot(cfg)
+    async with bot:
+        await bot.db.connect()
+        bot.add_dynamic_items(PomoButton, CheckInButton, StartLateButton, TaskLateButton, HubButton)
+        for ext in COGS:
+            await bot.load_extension(ext)
+
+        cmds = sorted(c.name for c in bot.tree.get_commands())
+        assert cmds == ["leaderboard", "plan", "profile", "setup", "stats", "subject", "timer"]
+
+        room_pub = await bot.db.create_room(111, 1, "Study Hall", is_temporary=False)
+        room_jtc = await bot.db.create_room(222, 1, "Personal", is_temporary=True, owner_id=99, is_locked=True)
+
+        assert len(build_timer_view(room_pub).children) == 8
+        assert len(build_timer_view(room_jtc).children) == 13
+        assert len(build_checkin_greeting_view(99, "2026-12-20").children) == 4
+        assert len(build_night_nudge_view(99, "2026-12-20").children) == 3
+        assert len(build_start_late_view(99, "2026-12-20").children) == 3
+        assert len(build_task_late_view(99, 1).children) == 3
+        assert len(build_pinned_hub_view().children) == 4
+
+        gs = await bot.db.get_guild_settings(1)
+        fake_guild = SimpleNamespace(id=1, name="Test Guild", me=None, get_channel=lambda cid: None)
+        for v in (
+            SetupWizardView(bot, fake_guild, gs),  # type: ignore[arg-type]
+            PublicRoomsConfigView(bot, fake_guild, [room_pub], gs),  # type: ignore[arg-type]
+            EditPublicRoomView(bot, fake_guild, room_pub),  # type: ignore[arg-type]
+            CamRoomConfigView(bot, fake_guild, [room_pub], gs),  # type: ignore[arg-type]
+        ):
+            assert all(0 <= (item.row or 0) <= 4 for item in v.children)
+
+        plan = await bot.db.get_or_create_daily_plan(1, 99, "2026-12-20")
+        await bot.db.add_plan_task(
+            plan_id=int(plan["id"]),
+            task_type="video",
+            title="Pathology Lecture",
+            subject="Pathology",
+            raw_video_mins=120,
+            playback_speed=1.5,
+            notes_ratio=0.5,
+            estimated_study_mins=80,
+            estimated_notes_mins=60,
+            total_mins=140,
+        )
+        tasks = await bot.db.get_plan_tasks(int(plan["id"]))
+        prefs = await bot.db.get_user_prefs(99)
+        planner_view = PlannerView(bot, 1, 99, plan, tasks, prefs, 0)
+        # With task_select added on Row 1, all 13 items fit cleanly across Discord rows 0..4
+        assert len(planner_view.children) == 13
+        assert all(0 <= (item.row or 0) <= 4 for item in planner_view.children)

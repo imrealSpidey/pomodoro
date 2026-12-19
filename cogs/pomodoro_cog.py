@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import TYPE_CHECKING
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
+if TYPE_CHECKING:
+    from bot import StudyBot
+
+logger = logging.getLogger(__name__)
+
+
+class PomodoroCog(commands.Cog):
+    def __init__(self, bot: StudyBot):
+        self.bot = bot
+
+    async def cog_load(self) -> None:
+        self.jtc_sweeper_loop.start()
+
+    async def cog_unload(self) -> None:
+        self.jtc_sweeper_loop.cancel()
+
+    @tasks.loop(minutes=1)
+    async def jtc_sweeper_loop(self) -> None:
+        try:
+            await self.bot.jtc.sweep_empty_temp_rooms()
+        except Exception:
+            logger.exception("Error in jtc_sweeper_loop")
+
+    @jtc_sweeper_loop.before_loop
+    async def _before_jtc_sweep(self) -> None:
+        await self.bot.wait_until_ready()
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
+        if member.bot:
+            return
+
+        # Enforce camera-only rooms on both channel joins and self_video toggles
+        await self.bot.video_watchdog.handle_voice_update(member, before, after)
+
+        if before.channel == after.channel:
+            return
+
+        guild = member.guild
+
+        # Trigger automatic wake-up check-in on VC join (non-blocking)
+        if after.channel is not None:
+            asyncio.create_task(self.bot.checkin.maybe_trigger_checkin(guild, member))
+
+        # Handle leaving old channel
+        if before.channel is not None and isinstance(before.channel, discord.VoiceChannel):
+            if before.channel.id not in self.bot.jtc.creating_channels:
+                before_room = await self.bot.db.get_room(before.channel.id)
+                if before_room is not None:
+                    await self.bot.tracker.handle_voice_leave(guild.id, member.id)
+                    if before_room["is_temporary"]:
+                        await self.bot.jtc.handle_owner_leave(before.channel, member.id)
+                    await self.bot.engine.handle_member_left_room(before.channel)
+
+        # Handle joining new channel
+        if after.channel is not None and isinstance(after.channel, discord.VoiceChannel):
+            gs = await self.bot.db.get_guild_settings(guild.id)
+            hub_id = gs.get("jtc_hub_channel_id")
+            if hub_id and after.channel.id == int(hub_id):
+                await self.bot.jtc.handle_hub_join(member, after.channel)
+                return
+
+            if after.channel.id not in self.bot.jtc.creating_channels:
+                after_room = await self.bot.db.get_room(after.channel.id)
+                if after_room is not None:
+                    await self.bot.tracker.handle_voice_join(
+                        guild.id,
+                        member.id,
+                        after.channel.id,
+                        after_room["state"],
+                    )
+                    await self.bot.engine.handle_member_joined_room(after.channel)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
+        if isinstance(channel, discord.VoiceChannel):
+            self.bot.video_watchdog.cancel_channel(channel.id)
+            room = await self.bot.db.get_room(channel.id)
+            if room is not None:
+                self.bot.engine.cleanup_room_runtime(channel.id)
+                stale = await self.bot.db.get_channel_active_sessions(channel.id)
+                for s in stale:
+                    await self.bot.tracker.handle_voice_leave(int(s["guild_id"]), int(s["user_id"]))
+                await self.bot.db.delete_room(channel.id)
+
+    @app_commands.command(name="timer", description="Show the current study room's Pomodoro timer and controls.")
+    @app_commands.describe(channel="Optional study voice channel (defaults to the voice channel you are in)")
+    @app_commands.guild_only()
+    async def cmd_timer(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.VoiceChannel | None = None,
+    ) -> None:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            return
+
+        target_ch = channel
+        if target_ch is None and interaction.user.voice and isinstance(interaction.user.voice.channel, discord.VoiceChannel):
+            target_ch = interaction.user.voice.channel
+
+        if target_ch is None:
+            rooms = await self.bot.db.get_guild_rooms(interaction.guild.id)
+            visible = [
+                r for r in rooms
+                if (ch := interaction.guild.get_channel(int(r["channel_id"])))
+                and isinstance(ch, discord.VoiceChannel)
+                and ch.permissions_for(interaction.user).connect
+            ]
+            if not visible:
+                await interaction.response.send_message(
+                    "No study rooms are set up yet! Ask an admin to run `/setup`.",
+                    ephemeral=True,
+                )
+                return
+            lines = [f"• <#{r['channel_id']}> — `{r['focus_mins']}/{r['break_mins']}` ({r['state'].upper()})" for r in visible]
+            embed = discord.Embed(
+                title="📚 Available Study Rooms",
+                description="Join any voice channel below to start studying:\n\n" + "\n".join(lines),
+                colour=discord.Colour.blurple(),
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        room = await self.bot.db.get_room(target_ch.id)
+        if room is None:
+            await interaction.response.send_message(
+                f"{target_ch.mention} doesn't have a Pomodoro timer attached.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        payload = await self.bot.engine.build_status_payload(room, ping_members=False)
+        kwargs: dict = {"embed": payload["embed"], "view": payload["view"], "ephemeral": True}
+        if payload["file"] is not None:
+            kwargs["file"] = payload["file"]
+        await interaction.followup.send(**kwargs)
+
+    @app_commands.command(name="subject", description="Set or clear what subject you are studying in voice chat.")
+    @app_commands.describe(topic="Subject or topic (leave blank to clear)")
+    @app_commands.guild_only()
+    async def cmd_subject(
+        self,
+        interaction: discord.Interaction,
+        topic: app_commands.Range[str, 1, 40] | None = None,
+    ) -> None:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            return
+        await self.bot.tracker.set_subject(interaction.guild.id, interaction.user.id, topic)
+        if interaction.user.voice and interaction.user.voice.channel:
+            room = await self.bot.db.get_room(interaction.user.voice.channel.id)
+            if room is not None:
+                await self.bot.engine.refresh_status_message(
+                    interaction.user.voice.channel.id,
+                    repost=False,
+                    ping_members=False,
+                )
+        msg = f"📚 Study subject set to **{topic}**." if topic else "🧹 Study subject cleared."
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+async def setup(bot: StudyBot) -> None:
+    await bot.add_cog(PomodoroCog(bot))

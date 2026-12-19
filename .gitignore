@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+.pytest_cache/
