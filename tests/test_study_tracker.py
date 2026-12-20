@@ -97,3 +97,47 @@ async def test_startup_reconciliation_closes_stale_sessions(tmp_path: Path):
         assert len(logs) == 1 and logs[0]["user_id"] == 100 and logs[0]["focus_secs"] >= 1700
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_live_todo_focus_deduction_and_no_double_counting(tmp_path: Path):
+    db = Database(tmp_path / "deduct.db")
+    await db.connect()
+    try:
+        tracker = StudyTracker(db, join_debounce_secs=0)
+        await db.create_room(channel_id=10, guild_id=1, room_name="Public Hall", is_temporary=False)
+        plan = await db.get_or_create_daily_plan(1, 100, "2026-12-20")
+        t1 = await db.add_plan_task(int(plan["id"]), "video", "Pharma Lect", "Pharma", total_mins=120)
+        t2 = await db.add_plan_task(int(plan["id"]), "qbank", "Path QBank", "Pathology", total_mins=60)
+
+        t0 = datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc)
+        await db.upsert_personal_timer(1, 100, 10, state="focus", linked_task_id=int(t1["id"]))
+        await db.upsert_active_session(
+            1, 100, 10, t0.isoformat(), t0.isoformat(), "focus",
+            subject_tag="Pharma Lect", linked_task_id=int(t1["id"]),
+        )
+
+        # Periodic 30m checkpoint flushes 1800s to t1
+        t_30 = t0 + timedelta(minutes=30)
+        await tracker.checkpoint_all_live(at_utc=t_30)
+        fresh_t1 = await db.get_plan_task(int(t1["id"]))
+        assert fresh_t1 is not None and fresh_t1["logged_focus_secs"] == 1800
+
+        # Switch mid-session after another 20m focus -> flushes remaining 1200s to t1 (total 3000s), links t2
+        t_50 = t_30 + timedelta(minutes=20)
+        await tracker.set_subject(1, 100, "Path QBank", linked_task_id=int(t2["id"]), at_utc=t_50)
+        fresh_t1 = await db.get_plan_task(int(t1["id"]))
+        assert fresh_t1 is not None and fresh_t1["logged_focus_secs"] == 3000
+
+        # User goes on 10m break -> breaks must NOT deduct from t2!
+        t_60 = t_50 + timedelta(minutes=10)
+        await tracker.checkpoint_user(1, 100, "focus", "break", at_utc=t_50)
+        await db.update_personal_timer(1, 100, state="break")
+        await tracker.handle_voice_leave(1, 100, at_utc=t_60)
+
+        fresh_t1 = await db.get_plan_task(int(t1["id"]))
+        fresh_t2 = await db.get_plan_task(int(t2["id"]))
+        assert fresh_t1 is not None and fresh_t1["logged_focus_secs"] == 3000
+        assert fresh_t2 is not None and fresh_t2["logged_focus_secs"] == 0
+    finally:
+        await db.close()

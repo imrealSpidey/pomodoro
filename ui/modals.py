@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import discord
 
 from db.database import get_study_date_str, utc_now
-from services.duration_parser import format_minutes, parse_clock_time, parse_duration_minutes, parse_mcq_score
+from services.duration_parser import format_hhmm_12h, format_minutes, parse_clock_time, parse_duration_minutes, parse_mcq_score
 from services.scheduler import estimate_qbank_task, estimate_video_task
 
 if TYPE_CHECKING:
@@ -58,10 +58,11 @@ class CustomPomodoroModal(discord.ui.Modal, title="Custom Pomodoro Intervals"):
         max_length=3,
     )
 
-    def __init__(self, bot: StudyBot, channel_id: int):
+    def __init__(self, bot: StudyBot, channel_id: int, is_personal: bool = False):
         super().__init__()
         self.bot = bot
         self.channel_id = channel_id
+        self.is_personal = is_personal
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         try:
@@ -77,8 +78,12 @@ class CustomPomodoroModal(discord.ui.Modal, title="Custom Pomodoro Intervals"):
             return
 
         await interaction.response.defer(ephemeral=True)
-        await self.bot.engine.update_preset(self.channel_id, f, b)
-        await interaction.followup.send(f"⏱️ Updated room timer to **{f}/{b} min**.", ephemeral=True)
+        if self.is_personal and interaction.guild is not None:
+            await self.bot.personal.update_user_preset(interaction.guild.id, interaction.user.id, f, b)
+            await interaction.followup.send(f"⏱️ Updated your personal session timer to **{f}/{b} min**.", ephemeral=True)
+        else:
+            await self.bot.engine.update_preset(self.channel_id, f, b)
+            await interaction.followup.send(f"⏱️ Updated room timer to **{f}/{b} min**.", ephemeral=True)
 
 
 class RenameRoomModal(discord.ui.Modal, title="Rename Study Room"):
@@ -540,4 +545,61 @@ class PomodoroRoutineModal(discord.ui.Modal, title="Pomodoro & Short/Long Breaks
             pomo_long_break_mins=long_brk,
         )
         await self.on_done(interaction)
+
+
+class MealEditModal(discord.ui.Modal, title="Customize Meal Time & Duration"):
+    time_input = discord.ui.TextInput(
+        label="Meal Time (e.g. 1:30 PM, or 'skip')",
+        placeholder="e.g. 1:30 PM, 9:00 PM, or skip",
+        default="1:30 PM",
+        max_length=20,
+    )
+    duration_input = discord.ui.TextInput(
+        label="Duration in minutes (0 to skip)",
+        placeholder="e.g. 30 or 45",
+        default="35",
+        max_length=3,
+    )
+
+    def __init__(
+        self,
+        meal: dict[str, Any],
+        on_done: Callable[[discord.Interaction, str, str, int], Awaitable[None]],
+    ):
+        super().__init__(title=f"Edit {meal['label']}"[:45])
+        self.meal = meal
+        self.on_done = on_done
+        self.time_input.default = format_hhmm_12h(meal["time_hhmm"])
+        self.duration_input.default = str(int(meal["duration_mins"]))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw_t = self.time_input.value.strip().lower()
+        raw_d = self.duration_input.value.strip().lower()
+
+        if raw_t in ("skip", "none", "off", "no"):
+            await self.on_done(interaction, "skipped", self.meal["time_hhmm"], int(self.meal["duration_mins"]))
+            return
+        if raw_t in ("had", "done", "already", "already had"):
+            await self.on_done(interaction, "already_had", self.meal["time_hhmm"], int(self.meal["duration_mins"]))
+            return
+
+        try:
+            parsed_t = parse_clock_time(raw_t)
+        except ValueError as exc:
+            await _send_modal_error(interaction, str(exc))
+            return
+
+        try:
+            dur = int(raw_d)
+            if not (0 <= dur <= 180):
+                raise ValueError
+        except ValueError:
+            await _send_modal_error(interaction, "Duration must be between `0` and `180` minutes (`0` skips this meal).")
+            return
+
+        hhmm = f"{parsed_t.hour:02d}:{parsed_t.minute:02d}"
+        if dur == 0:
+            await self.on_done(interaction, "skipped", hhmm, int(self.meal["duration_mins"]))
+            return
+        await self.on_done(interaction, "scheduled", hhmm, dur)
 

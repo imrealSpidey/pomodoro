@@ -13,11 +13,15 @@ from services.scheduler import (
     NOTES_RATIO_CHOICES,
     VIDEO_SPEED_CHOICES,
     ScheduleResult,
+    dump_meal_configs,
     estimate_qbank_task,
     estimate_video_task,
     format_offset_mins_12h,
     generate_schedule,
     hhmm_to_mins,
+    parse_meal_configs,
+    resolve_meals_for_day,
+    task_remaining_mins,
 )
 
 if TYPE_CHECKING:
@@ -51,6 +55,12 @@ async def _sync_plan_schedule_to_db(
     start_hhmm: str | None = None,
 ) -> ScheduleResult:
     use_start = start_hhmm or plan["start_time"]
+    meals = resolve_meals_for_day(
+        plan.get("meals_json"),
+        prefs.get("meal_config_json"),
+        use_start,
+        include_meals=bool(prefs.get("include_meals", 1)),
+    )
     res = generate_schedule(
         tasks=tasks,
         start_hhmm=use_start,
@@ -62,12 +72,12 @@ async def _sync_plan_schedule_to_db(
         pomo_short_break_mins=int(prefs.get("pomo_short_break_mins", 10)),
         pomo_long_break_every=int(prefs.get("pomo_long_break_every", 3)),
         pomo_long_break_mins=int(prefs.get("pomo_long_break_mins", 30)),
+        custom_meals=meals,
     )
-    await bot.db.update_daily_plan(
-        int(plan["id"]),
-        start_time=use_start,
-        is_generated=1,
-    )
+    update_kwargs: dict[str, Any] = {"start_time": use_start, "is_generated": 1}
+    if not plan.get("meals_json"):
+        update_kwargs["meals_json"] = dump_meal_configs(meals)
+    await bot.db.update_daily_plan(int(plan["id"]), **update_kwargs)
     for task_id, s_start, s_end, order in res.task_updates:
         await bot.db.update_plan_task(
             task_id,
@@ -166,7 +176,13 @@ async def build_planner_embed(
         embed.set_footer(text="Tip: Set your Pomodoro focus & short/long breaks under ⚙️ Routine.")
         return embed, plan, tasks, prefs
 
-    # Compute preview/active schedule
+    # Compute preview/active schedule using day's customized meals & remaining task budgets
+    meals = resolve_meals_for_day(
+        plan.get("meals_json"),
+        prefs.get("meal_config_json"),
+        plan["start_time"],
+        include_meals=bool(prefs.get("include_meals", 1)),
+    )
     sched = generate_schedule(
         tasks=tasks,
         start_hhmm=plan["start_time"],
@@ -178,6 +194,7 @@ async def build_planner_embed(
         pomo_short_break_mins=pomo_short,
         pomo_long_break_every=pomo_every,
         pomo_long_break_mins=pomo_long,
+        custom_meals=meals,
     )
 
     done_tasks = [t for t in tasks if t["status"] == "done"]
@@ -281,6 +298,10 @@ async def build_planner_embed(
             else:
                 icon = "📖"
                 detail = f"**{format_minutes(int(t['total_mins']))}**"
+            logged_s = int(t.get("logged_focus_secs", 0))
+            if logged_s > 0:
+                rem_m = task_remaining_mins(t)
+                detail += f" *({format_minutes(logged_s // 60)} done in VC • **{format_minutes(rem_m)} left**)*"
             draft_lines.append(f"`{idx}.` {icon} **{t['title']}** — {detail}")
         if draft_lines:
             embed.add_field(
@@ -482,28 +503,40 @@ class ChooseStartTimeView(discord.ui.View):
         tasks = await self.bot.db.get_plan_tasks(int(fresh_plan["id"]))
         prefs = await self.bot.db.get_user_prefs(self.user_id)
 
-        if self.mode == "generate" or fresh_plan["is_generated"]:
+        # Always keep morning check-in planned_start_at synced cleanly
+        tz = ZoneInfo(self.tz_name)
+        gs = await self.bot.db.get_guild_settings(self.guild_id)
+        plan_d = date.fromisoformat(fresh_plan["plan_date"])
+        s_h, s_m = map(int, hhmm.split(":", 1))
+        start_local = datetime(plan_d.year, plan_d.month, plan_d.day, s_h, s_m, tzinfo=tz)
+        if s_h < int(gs["day_reset_hour"]):
+            start_local += timedelta(days=1)
+        await self.bot.db.try_create_checkin(self.guild_id, self.user_id, fresh_plan["plan_date"])
+        await self.bot.db.update_checkin(
+            self.guild_id,
+            self.user_id,
+            fresh_plan["plan_date"],
+            planned_start_at=start_local.astimezone(ZoneInfo("UTC")).isoformat(),
+            start_reminder_sent=0,
+        )
+
+        if self.mode == "generate":
+            meals_view = ConfigureMealsView(
+                self.bot,
+                self.guild_id,
+                self.user_id,
+                fresh_plan,
+                prefs,
+                self.day_offset,
+                edit_defaults_mode=False,
+            )
+            await interaction.response.edit_message(embed=meals_view.build_embed(), view=meals_view)
+            return
+
+        if fresh_plan["is_generated"]:
             await _sync_plan_schedule_to_db(
                 self.bot, self.guild_id, self.user_id, fresh_plan, tasks, prefs, start_hhmm=hhmm
             )
-        else:
-            # Also update planned_start_at for morning check-in even while still in draft
-            tz = ZoneInfo(self.tz_name)
-            gs = await self.bot.db.get_guild_settings(self.guild_id)
-            plan_d = date.fromisoformat(fresh_plan["plan_date"])
-            s_h, s_m = map(int, hhmm.split(":", 1))
-            start_local = datetime(plan_d.year, plan_d.month, plan_d.day, s_h, s_m, tzinfo=tz)
-            if s_h < int(gs["day_reset_hour"]):
-                start_local += timedelta(days=1)
-            await self.bot.db.try_create_checkin(self.guild_id, self.user_id, fresh_plan["plan_date"])
-            await self.bot.db.update_checkin(
-                self.guild_id,
-                self.user_id,
-                fresh_plan["plan_date"],
-                planned_start_at=start_local.astimezone(ZoneInfo("UTC")).isoformat(),
-                start_reminder_sent=0,
-            )
-
         await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
 
     async def _custom_cb(self, interaction: discord.Interaction) -> None:
@@ -511,7 +544,20 @@ class ChooseStartTimeView(discord.ui.View):
 
         async def _after(sub_inter: discord.Interaction, hhmm: str) -> None:
             fresh_plan = await self.bot.db.get_daily_plan(self.guild_id, self.user_id, self.plan["plan_date"])
-            if fresh_plan and (self.mode == "generate" or fresh_plan["is_generated"]):
+            if fresh_plan and self.mode == "generate":
+                prefs = await self.bot.db.get_user_prefs(self.user_id)
+                meals_view = ConfigureMealsView(
+                    self.bot,
+                    self.guild_id,
+                    self.user_id,
+                    fresh_plan,
+                    prefs,
+                    self.day_offset,
+                    edit_defaults_mode=False,
+                )
+                await sub_inter.response.edit_message(embed=meals_view.build_embed(), view=meals_view)
+                return
+            if fresh_plan and fresh_plan["is_generated"]:
                 tasks = await self.bot.db.get_plan_tasks(int(fresh_plan["id"]))
                 prefs = await self.bot.db.get_user_prefs(self.user_id)
                 await _sync_plan_schedule_to_db(
@@ -525,6 +571,201 @@ class ChooseStartTimeView(discord.ui.View):
 
     async def _back_cb(self, interaction: discord.Interaction) -> None:
         await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+
+
+class ConfigureMealsView(discord.ui.View):
+    def __init__(
+        self,
+        bot: StudyBot,
+        guild_id: int,
+        user_id: int,
+        plan: dict[str, Any] | None,
+        prefs: dict[str, Any],
+        day_offset: int,
+        edit_defaults_mode: bool = False,
+    ):
+        super().__init__(timeout=240)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.plan = plan
+        self.prefs = prefs
+        self.day_offset = day_offset
+        self.edit_defaults_mode = edit_defaults_mode
+
+        if edit_defaults_mode or plan is None:
+            self.meals = parse_meal_configs(prefs.get("meal_config_json"))
+        else:
+            self.meals = resolve_meals_for_day(
+                plan.get("meals_json"),
+                prefs.get("meal_config_json"),
+                plan["start_time"],
+                include_meals=bool(prefs.get("include_meals", 1)),
+            )
+        self._rebuild()
+
+    def build_embed(self) -> discord.Embed:
+        if self.edit_defaults_mode:
+            title = "🍽️ Default Meal Times & Durations"
+            intro = (
+                "Set your **usual meal schedule** used as defaults whenever planning a day.\n"
+                "Tap any meal button below to toggle it ON/OFF, or use the dropdown to set exact time & minutes:"
+            )
+        else:
+            start_lbl = format_hhmm_12h(self.plan["start_time"]) if self.plan else "6:00 AM"
+            title = "🍽️ Customize Meals for This Schedule"
+            intro = (
+                f"**Planned Start:** `{start_lbl}`\n"
+                "Tell me which meals you want scheduled today, when you'll eat, and for how many minutes.\n"
+                "Tap any meal button to toggle **Scheduled ↔ Already Had / Skip**, or edit exact time & duration below:"
+            )
+
+        lines: list[str] = []
+        for m in self.meals:
+            st = m["status"]
+            if st == "scheduled":
+                lines.append(f"🟢 **{m['label']}:** `{format_hhmm_12h(m['time_hhmm'])}` • **{m['duration_mins']}m**")
+            elif st == "already_had":
+                lines.append(f"✅ **{m['label']}:** *Already had / before start*")
+            else:
+                lines.append(f"⏭️ **{m['label']}:** *Skipped / Not planned*")
+
+        return discord.Embed(
+            title=title,
+            description=intro + "\n\n" + "\n".join(lines),
+            colour=discord.Colour.blurple(),
+        )
+
+    def _rebuild(self) -> None:
+        self.clear_items()
+        short_names = {"breakfast": "Breakfast", "lunch": "Lunch", "tea": "Chai/Snack", "dinner": "Dinner"}
+        for idx, m in enumerate(self.meals):
+            st = m["status"]
+            sname = short_names.get(m["key"], m["key"].title())
+            if st == "scheduled":
+                lbl = f"🟢 {sname}: {format_hhmm_12h(m['time_hhmm'])}"
+                style = discord.ButtonStyle.primary
+            elif st == "already_had":
+                lbl = f"✅ {sname}: Had"
+                style = discord.ButtonStyle.secondary
+            else:
+                lbl = f"⏭️ {sname}: Skip"
+                style = discord.ButtonStyle.secondary
+
+            btn = discord.ui.Button(label=lbl[:80], style=style, row=0)
+
+            async def _toggle_cb(inter: discord.Interaction, meal_idx: int = idx) -> None:
+                cur_m = self.meals[meal_idx]
+                cur_st = cur_m["status"]
+                if self.edit_defaults_mode:
+                    cur_m["status"] = "skipped" if cur_st == "scheduled" else "scheduled"
+                else:
+                    # Cycle: scheduled -> already_had -> skipped -> scheduled
+                    nxt = {"scheduled": "already_had", "already_had": "skipped", "skipped": "scheduled"}[cur_st]
+                    cur_m["status"] = nxt
+                await self._save_meals()
+                self._rebuild()
+                await inter.response.edit_message(embed=self.build_embed(), view=self)
+
+            btn.callback = _toggle_cb
+            self.add_item(btn)
+
+        # Row 1: Select dropdown to edit exact time & duration via modal
+        options = [
+            discord.SelectOption(
+                label=f"✏️ Edit {m['label']} ({format_hhmm_12h(m['time_hhmm'])}, {m['duration_mins']}m)",
+                value=m["key"],
+            )
+            for m in self.meals
+        ]
+        sel = discord.ui.Select(placeholder="✏️ Pick a meal to customize time & minutes...", options=options, row=1)
+
+        async def _edit_select_cb(inter: discord.Interaction) -> None:
+            key = sel.values[0]
+            target_idx = next((i for i, item in enumerate(self.meals) if item["key"] == key), 0)
+            from ui.modals import MealEditModal
+
+            async def _after_modal(sub_inter: discord.Interaction, st: str, hhmm: str, dur: int) -> None:
+                self.meals[target_idx]["status"] = st
+                self.meals[target_idx]["time_hhmm"] = hhmm
+                self.meals[target_idx]["duration_mins"] = dur
+                await self._save_meals()
+                self._rebuild()
+                await sub_inter.response.edit_message(embed=self.build_embed(), view=self)
+
+            await inter.response.send_modal(MealEditModal(self.meals[target_idx], _after_modal))
+
+        sel.callback = _edit_select_cb
+        self.add_item(sel)
+
+        # Row 2: Actions
+        if self.edit_defaults_mode:
+            done_btn = discord.ui.Button(label="✅ Back to Routine", style=discord.ButtonStyle.success, row=2)
+
+            async def _done_cb(inter: discord.Interaction) -> None:
+                self.prefs = await self.bot.db.get_user_prefs(self.user_id)
+                rv = RoutineOptionsView(self.bot, self.guild_id, self.user_id, self.prefs, self.day_offset)
+                await rv._maybe_resync_generated_plan()
+                await inter.response.edit_message(embed=build_routine_embed(self.prefs), view=rv)
+
+            done_btn.callback = _done_cb
+            self.add_item(done_btn)
+        else:
+            gen_btn = discord.ui.Button(label="✨ Build My Timetable", style=discord.ButtonStyle.success, row=2)
+
+            async def _gen_cb(inter: discord.Interaction) -> None:
+                assert self.plan is not None
+                await self._save_meals()
+                fresh_plan = await self.bot.db.get_daily_plan(self.guild_id, self.user_id, self.plan["plan_date"]) or self.plan
+                tasks = await self.bot.db.get_plan_tasks(int(fresh_plan["id"]))
+                prefs = await self.bot.db.get_user_prefs(self.user_id)
+                # Respect include_meals=1 if at least one meal is scheduled for this day
+                if any(m["status"] == "scheduled" for m in self.meals) and not prefs.get("include_meals", 1):
+                    prefs = await self.bot.db.update_user_prefs(self.user_id, include_meals=1)
+                await _sync_plan_schedule_to_db(self.bot, self.guild_id, self.user_id, fresh_plan, tasks, prefs)
+                await open_planner_for_user(self.bot, inter, day_offset=self.day_offset, edit_existing=True)
+
+            gen_btn.callback = _gen_cb
+            self.add_item(gen_btn)
+
+            save_def_btn = discord.ui.Button(label="💾 Save as My Defaults", style=discord.ButtonStyle.primary, row=2)
+
+            async def _save_def_cb(inter: discord.Interaction) -> None:
+                clean_defaults = [
+                    {
+                        "key": m["key"],
+                        "label": m["label"],
+                        "status": "skipped" if m["status"] == "skipped" else "scheduled",
+                        "time_hhmm": m["time_hhmm"],
+                        "duration_mins": m["duration_mins"],
+                    }
+                    for m in self.meals
+                ]
+                self.prefs = await self.bot.db.update_user_prefs(
+                    self.user_id,
+                    meal_config_json=dump_meal_configs(clean_defaults),
+                )
+                save_def_btn.label = "✅ Saved as Defaults"
+                save_def_btn.disabled = True
+                await inter.response.edit_message(embed=self.build_embed(), view=self)
+
+            save_def_btn.callback = _save_def_cb
+            self.add_item(save_def_btn)
+
+            back_btn = discord.ui.Button(label="← Cancel", style=discord.ButtonStyle.secondary, row=2)
+
+            async def _back_plan_cb(inter: discord.Interaction) -> None:
+                await open_planner_for_user(self.bot, inter, day_offset=self.day_offset, edit_existing=True)
+
+            back_btn.callback = _back_plan_cb
+            self.add_item(back_btn)
+
+    async def _save_meals(self) -> None:
+        raw = dump_meal_configs(self.meals)
+        if self.edit_defaults_mode or self.plan is None:
+            self.prefs = await self.bot.db.update_user_prefs(self.user_id, meal_config_json=raw)
+        else:
+            await self.bot.db.update_daily_plan(int(self.plan["id"]), meals_json=raw)
 
 
 class ConfirmResetPlanView(discord.ui.View):
@@ -552,7 +793,7 @@ class ConfirmResetPlanView(discord.ui.View):
     @discord.ui.button(label="🗑️ YES, DELETE ALL & CLEAR", style=discord.ButtonStyle.danger, row=0)
     async def confirm_clear_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.bot.db.clear_plan_tasks(int(self.plan["id"]))
-        checkin = await self.bot.db.get_daily_checkin(self.guild_id, self.user_id, self.plan["plan_date"])
+        checkin = await self.bot.db.get_checkin(self.guild_id, self.user_id, self.plan["plan_date"])
         if checkin is not None:
             await self.bot.db.update_checkin(
                 self.guild_id,
@@ -844,6 +1085,13 @@ def build_routine_embed(prefs: dict[str, Any]) -> discord.Embed:
     sleep_h = int(prefs.get("target_sleep_mins", 480)) / 60
     goal_h = int(prefs.get("daily_goal_mins", 600)) / 60
 
+    alert_labels = {
+        "dm_and_chat": "DM + Hall Chat",
+        "dm": "DM Only",
+        "chat": "Hall Chat Only",
+        "silent": "Silent",
+    }
+    alert_str = alert_labels.get(str(prefs.get("phase_alert_mode", "dm_and_chat")), "DM + Hall Chat")
     long_brk_str = (
         f"**{pomo_long}m** after every **{pomo_every}** Pomodoros"
         if pomo_every > 0 and pomo_long > 0
@@ -852,10 +1100,11 @@ def build_routine_embed(prefs: dict[str, Any]) -> discord.Embed:
     embed = discord.Embed(
         title="⚙️ My Routine & Study Pace Preferences",
         description=(
-            "Customize your **Pomodoro cycles**, **short/long breaks**, **MCQ speed**, **meal breaks**, "
-            "and optional DM nudges. Healthy sleep (~8h) is encouraged, never forced.\n\n"
+            "Customize your **Pomodoro cycles**, **short/long breaks**, **default meal times**, **MCQ speed**, "
+            "and **VC phase alerts**. Healthy sleep (~8h) is encouraged, never forced.\n\n"
             f"⏱️ **Focus / Short Break:** `{pomo_focus}m Focus` / `{pomo_short}m Short Break`\n"
             f"🌿 **Long Break:** {long_brk_str}\n"
+            f"🔔 **VC Phase Alerts:** `{alert_str}`\n"
             f"🛏️ **Routine Targets:** Wake `{wake_str}` • Sleep `{sleep_h:g}h` • Goal `{goal_h:g}h/day`"
         ),
         colour=discord.Colour.blurple(),
@@ -955,6 +1204,28 @@ class RoutineOptionsView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=build_routine_embed(self.prefs), view=self)
 
+    @discord.ui.button(label="🍽️ Default Meal Times", style=discord.ButtonStyle.primary, row=2)
+    async def edit_default_meals(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        mv = ConfigureMealsView(
+            self.bot,
+            self.guild_id,
+            self.user_id,
+            None,
+            self.prefs,
+            self.day_offset,
+            edit_defaults_mode=True,
+        )
+        await interaction.response.edit_message(embed=mv.build_embed(), view=mv)
+
+    @discord.ui.button(label="🔔 VC Phase Alerts", style=discord.ButtonStyle.secondary, row=2)
+    async def cycle_phase_alert_mode(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        order = ["dm_and_chat", "dm", "chat", "silent"]
+        cur = str(self.prefs.get("phase_alert_mode", "dm_and_chat"))
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "dm_and_chat"
+        self.prefs = await self.bot.db.update_user_prefs(self.user_id, phase_alert_mode=nxt)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=build_routine_embed(self.prefs), view=self)
+
     @discord.ui.button(label="⏱️ Pomodoro & Breaks", style=discord.ButtonStyle.primary, row=3)
     async def edit_pomo_breaks(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         from ui.modals import PomodoroRoutineModal
@@ -1027,10 +1298,13 @@ class PlannerView(discord.ui.View):
             options = []
             for t in self.tasks[:25]:
                 icon = {"done": "✅", "in_progress": "▶️", "pending": "⬜", "deferred": "⏭️"}.get(t["status"], "⬜")
+                rem_m = task_remaining_mins(t)
+                logged_s = int(t.get("logged_focus_secs", 0))
+                prog = f" • {format_minutes(rem_m)} left" if (logged_s > 0 and t["status"] in ("pending", "in_progress")) else ""
                 options.append(
                     discord.SelectOption(
                         label=f"{icon} {t['title'][:80]}",
-                        description=f"{format_minutes(int(t['total_mins']))} • {t['task_type'].upper()}",
+                        description=f"{format_minutes(int(t['total_mins']))}{prog} • {t['task_type'].upper()}"[:100],
                         value=str(t["id"]),
                     )
                 )

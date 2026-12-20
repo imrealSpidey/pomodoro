@@ -99,12 +99,25 @@ class StudyTracker:
         self._pending_joins: dict[tuple[int, int], asyncio.Task] = {}
         self._lock = asyncio.Lock()
 
+    async def _get_live_stage_for_session(self, session: dict) -> str:
+        channel_id = int(session["channel_id"])
+        room = await self.db.get_room(channel_id)
+        if room is not None and room.get("timer_mode", "individual") == "individual":
+            pt = await self.db.get_personal_timer(int(session["guild_id"]), int(session["user_id"]))
+            if pt is not None:
+                return str(pt["state"])
+        if room is not None:
+            return str(room["state"])
+        return str(session["last_stage_state"])
+
     async def handle_voice_join(
         self,
         guild_id: int,
         user_id: int,
         channel_id: int,
         room_state: str,
+        linked_task_id: int | None = None,
+        subject_override: str | None = None,
     ) -> None:
         """Schedule a debounced session start for a member joining a tracked VC."""
         key = (guild_id, user_id)
@@ -124,6 +137,16 @@ class StudyTracker:
                     if room is None:
                         return
                     prefs = await self.db.get_user_prefs(user_id)
+                    pt = (
+                        await self.db.get_personal_timer(guild_id, user_id)
+                        if room.get("timer_mode", "individual") == "individual"
+                        else None
+                    )
+                    initial_stage = str(pt["state"]) if pt is not None else str(room["state"])
+                    eff_task_id = linked_task_id if linked_task_id is not None else (
+                        pt.get("linked_task_id") if pt is not None else None
+                    )
+                    subj = subject_override if subject_override is not None else prefs.get("last_subject")
                     now_iso = utc_now().isoformat()
                     await self.db.upsert_active_session(
                         guild_id=guild_id,
@@ -131,11 +154,11 @@ class StudyTracker:
                         channel_id=channel_id,
                         started_at=now_iso,
                         last_checkpoint_at=now_iso,
-                        last_stage_state=room["state"],
+                        last_stage_state=initial_stage,
                         focus_secs=0,
                         break_secs=0,
-                        subject_tag=prefs.get("last_subject"),
-                        linked_task_id=None,
+                        subject_tag=subj,
+                        linked_task_id=eff_task_id,
                     )
             except asyncio.CancelledError:
                 return
@@ -164,6 +187,48 @@ class StudyTracker:
             if session is not None:
                 await self._close_session_row(session, at_utc or utc_now())
 
+    async def _flush_session_delta_unlocked(
+        self,
+        session: dict,
+        stage_state: str,
+        now: datetime,
+    ) -> tuple[int, int]:
+        last_cp = parse_iso_utc(session["last_checkpoint_at"]) or now
+        elapsed = max(0, int((now - last_cp).total_seconds()))
+        focus_secs = int(session["focus_secs"])
+        break_secs = int(session["break_secs"])
+        if stage_state == "focus":
+            focus_secs += elapsed
+            if elapsed > 0 and session.get("linked_task_id"):
+                await self.db.increment_task_focus_secs(int(session["linked_task_id"]), elapsed)
+        elif stage_state == "break":
+            break_secs += elapsed
+        return focus_secs, break_secs
+
+    async def checkpoint_user(
+        self,
+        guild_id: int,
+        user_id: int,
+        previous_state: str,
+        new_state: str,
+        at_utc: datetime | None = None,
+    ) -> None:
+        """Flush elapsed seconds for a single user's active session (individual timer mode)."""
+        now = at_utc or utc_now()
+        async with self._lock:
+            session = await self.db.get_active_session(guild_id, user_id)
+            if session is None:
+                return
+            focus_secs, break_secs = await self._flush_session_delta_unlocked(session, previous_state, now)
+            await self.db.update_active_session(
+                guild_id,
+                user_id,
+                last_checkpoint_at=now.isoformat(),
+                last_stage_state=new_state,
+                focus_secs=focus_secs,
+                break_secs=break_secs,
+            )
+
     async def checkpoint_room(
         self,
         channel_id: int,
@@ -176,14 +241,7 @@ class StudyTracker:
         async with self._lock:
             sessions = await self.db.get_channel_active_sessions(channel_id)
             for session in sessions:
-                last_cp = parse_iso_utc(session["last_checkpoint_at"]) or now
-                elapsed = max(0, int((now - last_cp).total_seconds()))
-                focus_secs = int(session["focus_secs"])
-                break_secs = int(session["break_secs"])
-                if previous_state == "focus":
-                    focus_secs += elapsed
-                elif previous_state == "break":
-                    break_secs += elapsed
+                focus_secs, break_secs = await self._flush_session_delta_unlocked(session, previous_state, now)
                 await self.db.update_active_session(
                     session["guild_id"],
                     session["user_id"],
@@ -194,21 +252,13 @@ class StudyTracker:
                 )
 
     async def checkpoint_all_live(self, at_utc: datetime | None = None) -> None:
-        """Periodically flush active session counters to SQLite for crash safety."""
+        """Periodically flush active session counters to SQLite for crash safety and To-Do deduction."""
         now = at_utc or utc_now()
         async with self._lock:
             sessions = await self.db.get_all_active_sessions()
             for session in sessions:
-                room = await self.db.get_room(session["channel_id"])
-                stage = room["state"] if room else session["last_stage_state"]
-                last_cp = parse_iso_utc(session["last_checkpoint_at"]) or now
-                elapsed = max(0, int((now - last_cp).total_seconds()))
-                focus_secs = int(session["focus_secs"])
-                break_secs = int(session["break_secs"])
-                if stage == "focus":
-                    focus_secs += elapsed
-                elif stage == "break":
-                    break_secs += elapsed
+                stage = await self._get_live_stage_for_session(session)
+                focus_secs, break_secs = await self._flush_session_delta_unlocked(session, stage, now)
                 await self.db.update_active_session(
                     session["guild_id"],
                     session["user_id"],
@@ -223,18 +273,8 @@ class StudyTracker:
         user_id = int(session["user_id"])
         channel_id = int(session["channel_id"])
         started_at = parse_iso_utc(session["started_at"]) or ended_at
-        last_cp = parse_iso_utc(session["last_checkpoint_at"]) or ended_at
-
-        room = await self.db.get_room(channel_id)
-        current_stage = room["state"] if room else session["last_stage_state"]
-
-        elapsed = max(0, int((ended_at - last_cp).total_seconds()))
-        focus_secs = int(session["focus_secs"])
-        break_secs = int(session["break_secs"])
-        if current_stage == "focus":
-            focus_secs += elapsed
-        elif current_stage == "break":
-            break_secs += elapsed
+        current_stage = await self._get_live_stage_for_session(session)
+        focus_secs, break_secs = await self._flush_session_delta_unlocked(session, current_stage, ended_at)
 
         await self.db.delete_active_session(guild_id, user_id)
 
@@ -322,17 +362,34 @@ class StudyTracker:
         user_id: int,
         subject: str | None,
         linked_task_id: int | None = None,
+        at_utc: datetime | None = None,
+        credit_existing_focus: bool = False,
     ) -> None:
         clean = subject.strip()[:40] if subject else None
         await self.db.update_user_prefs(user_id, last_subject=clean)
-        session = await self.db.get_active_session(guild_id, user_id)
-        if session is not None:
-            await self.db.update_active_session(
-                guild_id,
-                user_id,
-                subject_tag=clean,
-                linked_task_id=linked_task_id,
-            )
+        now = at_utc or utc_now()
+        async with self._lock:
+            session = await self.db.get_active_session(guild_id, user_id)
+            if session is not None:
+                stage = await self._get_live_stage_for_session(session)
+                old_task_id = session.get("linked_task_id")
+                focus_secs, break_secs = await self._flush_session_delta_unlocked(session, stage, now)
+                # If switching from Free Study (unlinked) to a To-Do task mid-block, optionally credit accrued focus
+                if credit_existing_focus and old_task_id is None and linked_task_id is not None and focus_secs > 0:
+                    await self.db.increment_task_focus_secs(int(linked_task_id), focus_secs)
+                await self.db.update_active_session(
+                    guild_id,
+                    user_id,
+                    subject_tag=clean,
+                    linked_task_id=linked_task_id,
+                    last_checkpoint_at=now.isoformat(),
+                    last_stage_state=stage,
+                    focus_secs=focus_secs,
+                    break_secs=break_secs,
+                )
+        pt = await self.db.get_personal_timer(guild_id, user_id)
+        if pt is not None:
+            await self.db.update_personal_timer(guild_id, user_id, linked_task_id=linked_task_id)
 
     async def get_live_focus_by_user(self, guild_id: int, at_utc: datetime | None = None) -> dict[int, int]:
         """Return currently accruing (unflushed) focus seconds per user in the guild."""
@@ -342,8 +399,7 @@ class StudyTracker:
         for s in sessions:
             if int(s["guild_id"]) != guild_id:
                 continue
-            room = await self.db.get_room(int(s["channel_id"]))
-            stage = room["state"] if room else s["last_stage_state"]
+            stage = await self._get_live_stage_for_session(s)
             last_cp = parse_iso_utc(s["last_checkpoint_at"]) or now
             extra = max(0, int((now - last_cp).total_seconds())) if stage == "focus" else 0
             live = int(s["focus_secs"]) + extra
@@ -356,8 +412,7 @@ class StudyTracker:
         s = await self.db.get_active_session(guild_id, user_id)
         if s is None:
             return None
-        room = await self.db.get_room(int(s["channel_id"]))
-        stage = room["state"] if room else s["last_stage_state"]
+        stage = await self._get_live_stage_for_session(s)
         last_cp = parse_iso_utc(s["last_checkpoint_at"]) or now
         started_at = parse_iso_utc(s["started_at"]) or now
         extra = max(0, int((now - last_cp).total_seconds()))
@@ -366,6 +421,7 @@ class StudyTracker:
         return {
             "channel_id": int(s["channel_id"]),
             "subject_tag": s.get("subject_tag"),
+            "linked_task_id": s.get("linked_task_id"),
             "stage": stage,
             "focus_secs": focus_secs,
             "break_secs": break_secs,

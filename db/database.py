@@ -82,17 +82,27 @@ class Database:
             ("guild_settings", "video_grace_secs", "INTEGER NOT NULL DEFAULT 60"),
             ("guild_settings", "video_exempt_role_id", "INTEGER"),
             ("pomodoro_rooms", "require_video", "INTEGER NOT NULL DEFAULT 0"),
+            ("pomodoro_rooms", "timer_mode", "TEXT NOT NULL DEFAULT 'individual'"),
             ("user_preferences", "display_name", "TEXT"),
             ("user_preferences", "pomo_focus_mins", "INTEGER NOT NULL DEFAULT 50"),
             ("user_preferences", "pomo_short_break_mins", "INTEGER NOT NULL DEFAULT 10"),
             ("user_preferences", "pomo_long_break_every", "INTEGER NOT NULL DEFAULT 3"),
             ("user_preferences", "pomo_long_break_mins", "INTEGER NOT NULL DEFAULT 30"),
+            ("user_preferences", "meal_config_json", "TEXT"),
+            ("user_preferences", "phase_alert_mode", "TEXT NOT NULL DEFAULT 'dm_and_chat'"),
+            ("daily_plans", "meals_json", "TEXT"),
+            ("plan_tasks", "logged_focus_secs", "INTEGER NOT NULL DEFAULT 0"),
         ]
+        migrated_timer_mode = False
         for table, column, col_def in migrations:
             async with conn.execute(f"PRAGMA table_info({table})") as cur:
                 cols = {row[1] for row in await cur.fetchall()}
             if column not in cols:
                 await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+                if table == "pomodoro_rooms" and column == "timer_mode":
+                    migrated_timer_mode = True
+        if migrated_timer_mode:
+            await conn.execute("UPDATE pomodoro_rooms SET timer_mode = 'pod' WHERE is_temporary = 1")
 
     async def close(self) -> None:
         if self.conn is not None:
@@ -186,18 +196,20 @@ class Database:
         voice_alerts: bool = True,
         rename_channel: bool = True,
         require_video: bool = False,
+        timer_mode: str | None = None,
         is_temporary: bool = False,
         owner_id: int | None = None,
         is_locked: bool = False,
     ) -> dict[str, Any]:
         await self.get_guild_settings(guild_id)
+        mode = timer_mode or ("pod" if is_temporary else "individual")
         await self.execute(
             """
             INSERT OR REPLACE INTO pomodoro_rooms (
                 channel_id, guild_id, room_name, notification_channel_id,
                 focus_mins, break_mins, auto_start, voice_alerts, rename_channel,
-                require_video, is_temporary, owner_id, is_locked, state, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?)
+                require_video, timer_mode, is_temporary, owner_id, is_locked, state, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?)
             """,
             (
                 channel_id,
@@ -210,6 +222,7 @@ class Database:
                 int(voice_alerts),
                 int(rename_channel),
                 int(require_video),
+                mode,
                 int(is_temporary),
                 owner_id,
                 int(is_locked),
@@ -673,6 +686,15 @@ class Database:
     async def delete_plan_task(self, task_id: int) -> None:
         await self.execute("DELETE FROM plan_tasks WHERE id = ?", (task_id,))
 
+    async def increment_task_focus_secs(self, task_id: int, delta_secs: int) -> dict[str, Any] | None:
+        if delta_secs <= 0:
+            return await self.get_plan_task(task_id)
+        await self.execute(
+            "UPDATE plan_tasks SET logged_focus_secs = COALESCE(logged_focus_secs, 0) + ? WHERE id = ?",
+            (int(delta_secs), int(task_id)),
+        )
+        return await self.get_plan_task(task_id)
+
     async def clear_plan_tasks(self, plan_id: int) -> None:
         await self.execute("DELETE FROM plan_tasks WHERE plan_id = ?", (plan_id,))
         await self.execute("UPDATE daily_plans SET is_generated = 0 WHERE id = ?", (plan_id,))
@@ -756,6 +778,98 @@ class Database:
 
     async def delete_mcq_result(self, result_id: int) -> None:
         await self.execute("DELETE FROM mcq_results WHERE id = ?", (result_id,))
+
+    # ----- Personal Study Timers -----
+
+    async def upsert_personal_timer(
+        self,
+        guild_id: int,
+        user_id: int,
+        channel_id: int,
+        state: str = "idle",
+        paused_from_state: str | None = None,
+        focus_mins: int = 50,
+        break_mins: int = 10,
+        long_break_every: int = 3,
+        long_break_mins: int = 30,
+        cycle_count: int = 0,
+        stage_started_at: str | None = None,
+        stage_ends_at: str | None = None,
+        paused_remaining_secs: int | None = None,
+        linked_task_id: int | None = None,
+        prompt_msg_id: int | None = None,
+        prompt_channel_id: int | None = None,
+    ) -> dict[str, Any]:
+        await self.execute(
+            """
+            INSERT OR REPLACE INTO personal_study_timers (
+                guild_id, user_id, channel_id, state, paused_from_state,
+                focus_mins, break_mins, long_break_every, long_break_mins,
+                cycle_count, stage_started_at, stage_ends_at, paused_remaining_secs,
+                linked_task_id, prompt_msg_id, prompt_channel_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                guild_id,
+                user_id,
+                channel_id,
+                state,
+                paused_from_state,
+                focus_mins,
+                break_mins,
+                long_break_every,
+                long_break_mins,
+                cycle_count,
+                stage_started_at,
+                stage_ends_at,
+                paused_remaining_secs,
+                linked_task_id,
+                prompt_msg_id,
+                prompt_channel_id,
+                utc_now_iso(),
+            ),
+        )
+        row = await self.get_personal_timer(guild_id, user_id)
+        assert row is not None
+        return row
+
+    async def get_personal_timer(self, guild_id: int, user_id: int) -> dict[str, Any] | None:
+        return await self.fetchone(
+            "SELECT * FROM personal_study_timers WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+
+    async def get_channel_personal_timers(self, channel_id: int) -> list[dict[str, Any]]:
+        return await self.fetchall(
+            "SELECT * FROM personal_study_timers WHERE channel_id = ? ORDER BY created_at ASC",
+            (channel_id,),
+        )
+
+    async def get_all_personal_timers(self) -> list[dict[str, Any]]:
+        return await self.fetchall("SELECT * FROM personal_study_timers")
+
+    async def update_personal_timer(self, guild_id: int, user_id: int, **fields: Any) -> dict[str, Any] | None:
+        if not fields:
+            return await self.get_personal_timer(guild_id, user_id)
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        vals = tuple(fields.values()) + (guild_id, user_id)
+        await self.execute(
+            f"UPDATE personal_study_timers SET {cols} WHERE guild_id = ? AND user_id = ?",
+            vals,
+        )
+        return await self.get_personal_timer(guild_id, user_id)
+
+    async def delete_personal_timer(self, guild_id: int, user_id: int) -> None:
+        await self.execute(
+            "DELETE FROM personal_study_timers WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+
+    async def clear_channel_personal_timers(self, channel_id: int) -> None:
+        await self.execute(
+            "DELETE FROM personal_study_timers WHERE channel_id = ?",
+            (channel_id,),
+        )
 
     async def get_user_mcq_summary(
         self,

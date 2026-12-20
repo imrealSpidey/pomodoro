@@ -3,7 +3,9 @@ from services.scheduler import (
     estimate_qbank_task,
     estimate_video_task,
     generate_schedule,
+    resolve_meals_for_day,
     split_into_pomodoro_chunks,
+    task_remaining_mins,
 )
 
 
@@ -164,3 +166,56 @@ def test_human_pomodoro_long_tasks_breaks_and_meals():
         pomo_long_break_mins=30,
     )
     assert all(s.kind != "long_break" for s in res_no_long.slots)
+
+
+def test_custom_meals_and_logged_focus_remaining_deduction():
+    tasks = [
+        {
+            "id": 21,
+            "task_type": "video",
+            "title": "Anatomy Lecture",
+            "playback_speed": 1.5,
+            "estimated_study_mins": 180,
+            "estimated_notes_mins": 120,
+            "total_mins": 300,
+            "logged_focus_secs": 120 * 60,  # 2h already deducted from VC -> 180m left
+            "status": "in_progress",
+            "sort_order": 1,
+        }
+    ]
+    assert task_remaining_mins(tasks[0]) == 180
+
+    # Student starts at 2:00 PM: Breakfast & Lunch auto-suggest as already_had, Dinner customized to 8:45 PM for 25m
+    meals = resolve_meals_for_day(None, None, "14:00", include_meals=True)
+    by_key = {m["key"]: m for m in meals}
+    assert by_key["breakfast"]["status"] == "already_had"
+    assert by_key["lunch"]["status"] == "already_had"
+    assert by_key["tea"]["status"] == "scheduled"
+    assert by_key["dinner"]["status"] == "scheduled"
+
+    # Skip chai, schedule Lunch late at 2:55 PM (25m) and keep Dinner at 8:45 PM (25m)
+    by_key["tea"]["status"] = "skipped"
+    by_key["lunch"]["status"] = "scheduled"
+    by_key["lunch"]["time_hhmm"] = "14:55"
+    by_key["lunch"]["duration_mins"] = 25
+    by_key["dinner"]["time_hhmm"] = "20:45"
+    by_key["dinner"]["duration_mins"] = 25
+
+    res = generate_schedule(
+        tasks=tasks,
+        start_hhmm="14:00",
+        pomo_focus_mins=50,
+        pomo_short_break_mins=10,
+        pomo_long_break_every=3,
+        pomo_long_break_mins=30,
+        custom_meals=meals,
+    )
+    # Only remaining 180m of Anatomy scheduled (not the original 300m)
+    assert res.total_study_mins == 180
+    meal_slots = [s for s in res.slots if s.kind == "meal"]
+    meal_titles = " | ".join(m.title for m in meal_slots)
+    assert "Lunch" in meal_titles
+    assert "Chai" not in meal_titles
+    assert "Breakfast" not in meal_titles
+    lunch_slot = next(m for m in meal_slots if "Lunch" in m.title)
+    assert lunch_slot.end_mins - lunch_slot.start_mins == 25

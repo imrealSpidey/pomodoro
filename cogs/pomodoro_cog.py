@@ -73,13 +73,15 @@ class PomodoroCog(commands.Cog):
         if after.channel is not None:
             asyncio.create_task(self.bot.checkin.maybe_trigger_checkin(guild, member))
 
-        # Handle leaving old channel
+        # Handle leaving old channel (flush tracker BEFORE deleting personal_study_timers row!)
         if before.channel is not None and isinstance(before.channel, discord.VoiceChannel):
             try:
                 if before.channel.id not in self.bot.jtc.creating_channels:
                     before_room = await self.bot.db.get_room(before.channel.id)
                     if before_room is not None:
                         await self.bot.tracker.handle_voice_leave(guild.id, member.id)
+                        if before_room.get("timer_mode", "individual") == "individual":
+                            await self.bot.personal.handle_member_left(guild.id, member.id, before.channel.id)
                         if before_room["is_temporary"]:
                             await self.bot.jtc.handle_owner_leave(before.channel, member.id)
                         await self.bot.engine.handle_member_left_room(before.channel)
@@ -104,7 +106,10 @@ class PomodoroCog(commands.Cog):
                             after.channel.id,
                             after_room["state"],
                         )
-                        await self.bot.engine.handle_member_joined_room(after.channel)
+                        if after_room.get("timer_mode", "individual") == "individual":
+                            await self.bot.personal.handle_member_joined(member, after.channel)
+                        else:
+                            await self.bot.engine.handle_member_joined_room(after.channel)
             except Exception:
                 logger.exception("Error handling voice join for %s in %s", member.id, after.channel.id)
 
@@ -115,9 +120,11 @@ class PomodoroCog(commands.Cog):
             room = await self.bot.db.get_room(channel.id)
             if room is not None:
                 self.bot.engine.cleanup_room_runtime(channel.id)
+                self.bot.personal.cleanup_room_runtime(channel.id)
                 stale = await self.bot.db.get_channel_active_sessions(channel.id)
                 for s in stale:
                     await self.bot.tracker.handle_voice_leave(int(s["guild_id"]), int(s["user_id"]))
+                await self.bot.db.clear_channel_personal_timers(channel.id)
                 await self.bot.db.delete_room(channel.id)
 
     @app_commands.command(name="timer", description="Show the current study room's Pomodoro timer and controls.")
@@ -167,11 +174,15 @@ class PomodoroCog(commands.Cog):
             return
 
         await interaction.response.defer(ephemeral=True, thinking=True)
-        payload = await self.bot.engine.build_status_payload(room, ping_members=False)
-        kwargs: dict = {"embed": payload["embed"], "view": payload["view"], "ephemeral": True}
-        if payload["file"] is not None:
-            kwargs["file"] = payload["file"]
-        await interaction.followup.send(**kwargs)
+        if room.get("timer_mode", "individual") == "individual":
+            payload = await self.bot.personal.build_roster_payload(room)
+            await interaction.followup.send(embed=payload["embed"], view=payload["view"], ephemeral=True)
+        else:
+            payload = await self.bot.engine.build_status_payload(room, ping_members=False)
+            kwargs: dict = {"embed": payload["embed"], "view": payload["view"], "ephemeral": True}
+            if payload["file"] is not None:
+                kwargs["file"] = payload["file"]
+            await interaction.followup.send(**kwargs)
 
     @app_commands.command(name="subject", description="Set or clear what subject you are studying in voice chat.")
     @app_commands.describe(topic="Subject or topic (leave blank to clear)")

@@ -10,6 +10,7 @@ from config import Config, load_config
 from db.database import Database
 from services.checkin_service import CheckInService
 from services.jtc_manager import JTCManager
+from services.personal_timer import PersonalTimerEngine
 from services.study_tracker import StudyTracker
 from services.timer_engine import TimerEngine
 from services.video_watchdog import VideoWatchdog
@@ -24,7 +25,14 @@ from ui.checkin_view import (
     build_task_late_view,
 )
 from ui.setup_view import HubButton
-from ui.timer_view import PomoButton, build_timer_view
+from ui.timer_view import (
+    PersonalButton,
+    PomoButton,
+    build_individual_roster_view,
+    build_join_prompt_view,
+    build_phase_alert_view,
+    build_timer_view,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -54,11 +62,16 @@ class StudyBot(commands.Bot):
         self.audio = VoiceAudioService()
         self.tracker = StudyTracker(self.db)
         self.engine = TimerEngine(self, self.db, self.tracker, self.audio)
+        self.personal = PersonalTimerEngine(self, self.db, self.tracker)
         self.jtc = JTCManager(self, self.db, self.engine, self.tracker)
         self.checkin = CheckInService(self, self.db)
         self.video_watchdog = VideoWatchdog(self, self.db)
 
         self.engine.view_factory = build_timer_view
+        self.engine.on_individual_refresh = self.personal.refresh_room_roster
+        self.personal.roster_view_factory = build_individual_roster_view
+        self.personal.join_prompt_view_factory = build_join_prompt_view
+        self.personal.phase_alert_view_factory = build_phase_alert_view
         self.checkin.checkin_view_factory = build_checkin_greeting_view
         self.checkin.night_nudge_view_factory = build_night_nudge_view
         self.checkin.start_late_view_factory = build_start_late_view
@@ -68,10 +81,16 @@ class StudyBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         await self.db.connect()
+        audio_ok, audio_msg = self.audio.probe_audio_status()
+        if audio_ok:
+            logger.info("Voice audio status: %s", audio_msg)
+        else:
+            logger.warning("Voice audio status: %s", audio_msg)
 
         # Register persistent DynamicItems so all buttons survive bot restarts
         self.add_dynamic_items(
             PomoButton,
+            PersonalButton,
             CheckInButton,
             StartLateButton,
             TaskLateButton,
@@ -115,6 +134,7 @@ class StudyBot(commands.Bot):
 
         await self.tracker.reconcile_on_startup(live_members_by_channel)
         await self.engine.restore_all_rooms()
+        await self.personal.restore_all_personal_timers()
         await self.video_watchdog.reconcile_on_startup()
         logger.info("Reconciled %s room(s) and live voice sessions.", len(rooms))
 
@@ -127,6 +147,11 @@ class StudyBot(commands.Bot):
             try:
                 for room in await self.db.get_all_rooms():
                     self.engine.cleanup_room_runtime(int(room["channel_id"]))
+                    self.personal.cleanup_room_runtime(int(room["channel_id"]))
+                for (gid, uid) in list(self.personal._stage_tasks.keys()):
+                    self.personal._cancel_stage_task(gid, uid)
+                for (gid, uid) in list(self.personal._auto_start_tasks.keys()):
+                    self.personal._cancel_auto_start_task(gid, uid)
             except Exception:
                 logger.debug("Error cleaning up room runtimes during shutdown", exc_info=True)
             await self.db.close()

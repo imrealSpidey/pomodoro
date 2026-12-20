@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,12 +30,93 @@ MCQ_PACE_CHOICES: list[tuple[float, str]] = [
 ]
 
 MEAL_WINDOWS: list[tuple[str, int, int, int]] = [
-    # (label, preferred_start_mins, duration_mins, latest_trigger_mins)
+    # Fallback default meal windows when custom_meals is omitted
     ("🍳 Breakfast", 8 * 60, 30, 9 * 60 + 30),
     ("🍱 Lunch", 13 * 60, 45, 14 * 60 + 30),
     ("☕ Evening Chai / Rest", 17 * 60 + 15, 20, 18 * 60 + 30),
     ("🍽️ Dinner", 20 * 60 + 30, 45, 22 * 60),
 ]
+
+DEFAULT_MEAL_CONFIGS: list[dict[str, Any]] = [
+    {"key": "breakfast", "label": "🍳 Breakfast", "status": "scheduled", "time_hhmm": "08:00", "duration_mins": 30},
+    {"key": "lunch", "label": "🍱 Lunch", "status": "scheduled", "time_hhmm": "13:00", "duration_mins": 35},
+    {"key": "tea", "label": "☕ Evening Chai / Snack", "status": "scheduled", "time_hhmm": "17:15", "duration_mins": 20},
+    {"key": "dinner", "label": "🍽️ Dinner", "status": "scheduled", "time_hhmm": "20:30", "duration_mins": 40},
+]
+
+
+def default_meal_configs() -> list[dict[str, Any]]:
+    return copy.deepcopy(DEFAULT_MEAL_CONFIGS)
+
+
+def parse_meal_configs(raw_json: str | None) -> list[dict[str, Any]]:
+    defaults = default_meal_configs()
+    if not raw_json:
+        return defaults
+    try:
+        parsed = json.loads(raw_json)
+        if not isinstance(parsed, list):
+            return defaults
+    except (ValueError, TypeError):
+        return defaults
+
+    by_key = {str(item.get("key")): item for item in parsed if isinstance(item, dict) and item.get("key")}
+    out: list[dict[str, Any]] = []
+    for base in defaults:
+        item = by_key.get(base["key"])
+        if item is None:
+            out.append(base)
+            continue
+        status = str(item.get("status", "scheduled"))
+        if status not in ("scheduled", "already_had", "skipped"):
+            status = "scheduled"
+        time_hhmm = str(item.get("time_hhmm", base["time_hhmm"]))
+        try:
+            hhmm_to_mins(time_hhmm)
+        except Exception:
+            time_hhmm = base["time_hhmm"]
+        dur = max(0, min(180, int(item.get("duration_mins", base["duration_mins"]))))
+        out.append(
+            {
+                "key": base["key"],
+                "label": str(item.get("label") or base["label"]),
+                "status": status,
+                "time_hhmm": time_hhmm,
+                "duration_mins": dur,
+            }
+        )
+    return out
+
+
+def dump_meal_configs(meals: list[dict[str, Any]]) -> str:
+    return json.dumps(meals, ensure_ascii=False)
+
+
+def resolve_meals_for_day(
+    plan_meals_json: str | None,
+    pref_meals_json: str | None,
+    start_hhmm: str,
+    include_meals: bool = True,
+) -> list[dict[str, Any]]:
+    if plan_meals_json:
+        meals = parse_meal_configs(plan_meals_json)
+    else:
+        meals = parse_meal_configs(pref_meals_json)
+        start_m = hhmm_to_mins(start_hhmm)
+        for m in meals:
+            if m["status"] == "scheduled" and hhmm_to_mins(m["time_hhmm"]) <= start_m - 25:
+                m["status"] = "already_had"
+    if not include_meals:
+        for m in meals:
+            if m["status"] == "scheduled":
+                m["status"] = "skipped"
+    return meals
+
+
+def task_remaining_mins(task: dict[str, Any]) -> int:
+    total = max(1, int(task.get("total_mins", 0)))
+    logged_mins = max(0, int(task.get("logged_focus_secs", 0)) // 60)
+    return max(0, total - logged_mins)
 
 
 def hhmm_to_mins(hhmm: str) -> int:
@@ -195,6 +278,7 @@ def generate_schedule(
     pomo_short_break_mins: int = 10,
     pomo_long_break_every: int = 3,
     pomo_long_break_mins: int = 30,
+    custom_meals: list[dict[str, Any]] | None = None,
 ) -> ScheduleResult:
     """
     Allocate pending/in_progress tasks into human Pomodoro focus chunks with personalized
@@ -228,20 +312,39 @@ def generate_schedule(
     pomodoro_count = 0
     blocks_since_long = 0
 
+    active_meal_windows: list[tuple[str, int, int, int]] = []
+    if include_meals:
+        if custom_meals is not None:
+            for m in custom_meals:
+                if m.get("status", "scheduled") != "scheduled":
+                    continue
+                m_dur = max(0, int(m.get("duration_mins", 0)))
+                if m_dur <= 0:
+                    continue
+                m_pref = hhmm_to_mins(str(m.get("time_hhmm", "13:00")))
+                # Also handle post-midnight custom meal entries gracefully if before start_hhmm? Keep direct if after start
+                active_meal_windows.append((str(m.get("label", "🍽️ Meal")), m_pref, m_dur, m_pref + 90))
+            active_meal_windows.sort(key=lambda w: w[1])
+        else:
+            active_meal_windows = list(MEAL_WINDOWS)
+
     def _due_meal(cur: int) -> tuple[str, int, int] | None:
         if not include_meals:
             return None
-        for label, meal_pref, meal_dur, meal_latest in MEAL_WINDOWS:
+        for label, meal_pref, meal_dur, meal_latest in active_meal_windows:
             if label in used_meals:
                 continue
             if start_mins <= meal_latest and (meal_pref - 25) <= cur <= meal_latest:
                 return label, meal_pref, meal_dur
         return None
 
-    # Expand ordered tasks into individual Pomodoro focus blocks so breaks & meals fall naturally
+    # Expand ordered tasks into individual Pomodoro focus blocks using remaining unlogged minutes
     flat_blocks: list[tuple[int, dict[str, Any], int, int, int, str | None]] = []
     for order_idx, task in enumerate(ordered, start=1):
-        dur = max(5, int(task["total_mins"]))
+        rem_mins = task_remaining_mins(task)
+        if int(task.get("logged_focus_secs", 0)) > 0 and rem_mins <= 0:
+            continue
+        dur = max(5, rem_mins if rem_mins > 0 else int(task["total_mins"]))
         chunks = split_into_pomodoro_chunks(dur, pomo_focus_mins)
         breakdown: str | None = None
         if task["task_type"] == "video":

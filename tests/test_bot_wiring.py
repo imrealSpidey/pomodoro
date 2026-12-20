@@ -15,6 +15,7 @@ from ui.checkin_view import (
 )
 from ui.planner_view import (
     ChooseStartTimeView,
+    ConfigureMealsView,
     ConfirmCompleteTaskView,
     ConfirmResetPlanView,
     PlannerView,
@@ -33,7 +34,14 @@ from ui.setup_view import (
     SetupWizardView,
     build_pinned_hub_view,
 )
-from ui.timer_view import PomoButton, build_timer_view
+from ui.timer_view import (
+    PersonalButton,
+    PomoButton,
+    build_individual_roster_view,
+    build_join_prompt_view,
+    build_phase_alert_view,
+    build_timer_view,
+)
 
 
 @pytest.mark.asyncio
@@ -47,7 +55,7 @@ async def test_bot_wiring_commands_and_views(tmp_path: Path):
     bot = StudyBot(cfg)
     async with bot:
         await bot.db.connect()
-        bot.add_dynamic_items(PomoButton, CheckInButton, StartLateButton, TaskLateButton, HubButton)
+        bot.add_dynamic_items(PomoButton, PersonalButton, CheckInButton, StartLateButton, TaskLateButton, HubButton)
         for ext in COGS:
             await bot.load_extension(ext)
 
@@ -56,9 +64,14 @@ async def test_bot_wiring_commands_and_views(tmp_path: Path):
 
         room_pub = await bot.db.create_room(111, 1, "Study Hall", is_temporary=False)
         room_jtc = await bot.db.create_room(222, 1, "Personal", is_temporary=True, owner_id=99, is_locked=True)
+        assert room_pub["timer_mode"] == "individual"
+        assert room_jtc["timer_mode"] == "pod"
 
         assert len(build_timer_view(room_pub).children) == 8
-        assert len(build_timer_view(room_jtc).children) == 13
+        assert len(build_timer_view(room_jtc).children) == 14
+        assert len(build_individual_roster_view(room_pub).children) == 8
+        room_jtc_ind = dict(room_jtc, timer_mode="individual")
+        assert len(build_individual_roster_view(room_jtc_ind).children) == 13
         assert len(build_checkin_greeting_view(99, "2026-12-20").children) == 4
         assert len(build_night_nudge_view(99, "2026-12-20").children) == 3
         assert len(build_start_late_view(99, "2026-12-20").children) == 3
@@ -97,7 +110,7 @@ async def test_bot_wiring_commands_and_views(tmp_path: Path):
             prefs["pomo_long_break_mins"],
         ) == (50, 10, 3, 30)
         routine_view = RoutineOptionsView(bot, 1, 99, prefs, 0)
-        assert len(routine_view.children) == 9
+        assert len(routine_view.children) == 11
         assert all(0 <= (item.row or 0) <= 4 for item in routine_view.children)
         planner_view = PlannerView(bot, 1, 99, plan, tasks, prefs, 0)
         # With task_select added on Row 1, all 13 items fit cleanly across Discord rows 0..4
@@ -131,7 +144,11 @@ async def test_bot_wiring_commands_and_views(tmp_path: Path):
             PostCustomCompleteView(bot, 1, 99, updated_tasks[0], 0),
             ChooseStartTimeView(bot, 1, 99, plan, prefs, "Asia/Kolkata", 0, mode="generate"),
             ChooseStartTimeView(bot, 1, 99, plan, prefs, "Asia/Kolkata", 1, mode="set"),
+            ConfigureMealsView(bot, 1, 99, plan, prefs, 0, edit_defaults_mode=False),
+            ConfigureMealsView(bot, 1, 99, None, prefs, 0, edit_defaults_mode=True),
             ConfirmResetPlanView(bot, 1, 99, plan, updated_tasks, 0),
+            build_join_prompt_view(1, 99, updated_tasks, 111),
+            build_phase_alert_view(1, 99, updated_tasks[0], 111),
         ):
             assert all(0 <= (item.row or 0) <= 4 for item in v.children)
 

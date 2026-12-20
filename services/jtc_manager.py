@@ -272,6 +272,7 @@ class JTCManager:
         stale = await self.db.get_channel_active_sessions(channel_id)
         for s in stale:
             await self.tracker.handle_voice_leave(int(s["guild_id"]), int(s["user_id"]))
+        await self.db.clear_channel_personal_timers(channel_id)
 
         await self.db.delete_room(channel_id)
         ch = self.bot.get_channel(channel_id)

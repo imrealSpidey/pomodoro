@@ -237,12 +237,13 @@ async def build_setup_embed(bot: StudyBot, guild: discord.Guild) -> discord.Embe
         ch = guild.get_channel(int(cid))
         return ch.mention if ch else f"`Missing ({cid})`"
 
-    pub_lines = [
-        f"• <#{r['channel_id']}> (`{r['focus_mins']}/{r['break_mins']}`"
-        + (" • 📹 Cam-Only" if r.get("require_video") else "")
-        + ")"
-        for r in rooms
-    ] or ["`None yet — use Quick Auto-Setup or Add Public VC`"]
+    pub_lines = []
+    for r in rooms:
+        mode_tag = "Individual" if r.get("timer_mode", "individual") == "individual" else f"Pod {r['focus_mins']}/{r['break_mins']}"
+        cam_tag = " • 📹 Cam-Only" if r.get("require_video") else ""
+        pub_lines.append(f"• <#{r['channel_id']}> (`{mode_tag}`{cam_tag})")
+    if not pub_lines:
+        pub_lines = ["`None yet — use Quick Auto-Setup or Add Public VC`"]
 
     exempt_rid = gs.get("video_exempt_role_id")
     exempt_str = f"<@&{exempt_rid}>" if exempt_rid else "`None`"
@@ -399,6 +400,8 @@ class EditPublicRoomView(discord.ui.View):
 
     def _sync(self) -> None:
         r = self.room
+        mode = r.get("timer_mode", "individual")
+        self.toggle_mode.label = f"🔀 Mode: {'Individual' if mode == 'individual' else 'Synced Pod'}"
         self.toggle_autostart.label = f"⚡ Auto-Start: {'ON' if r.get('auto_start', 1) else 'OFF'}"
         self.toggle_chimes.label = f"🔊 Chimes: {'ON' if r.get('voice_alerts', 1) else 'OFF'}"
         self.toggle_cam.label = f"📹 Cam-Only: {'ON' if r.get('require_video') else 'OFF'}"
@@ -408,14 +411,20 @@ class EditPublicRoomView(discord.ui.View):
         r = self.room
         notif_id = r.get("notification_channel_id")
         notif_str = f"<#{notif_id}>" if notif_id else f"<#{r['channel_id']}> *(VC's built-in chat)*"
+        mode_str = (
+            "Individual Timers *(each student runs their own clock & To-Do)*"
+            if r.get("timer_mode", "individual") == "individual"
+            else "Synced Group Pod *(everyone shares one clock + VC chimes)*"
+        )
         return discord.Embed(
             title=f"📚 Configure Public Room: {r['room_name']}",
             description=(
                 f"• **Voice Channel:** <#{r['channel_id']}>\n"
-                f"• **Pomodoro Interval:** `{r['focus_mins']}m Focus / {r['break_mins']}m Break`\n"
+                f"• **Timer Mode:** {mode_str}\n"
+                f"• **Pod Fallback Interval:** `{r['focus_mins']}m Focus / {r['break_mins']}m Break`\n"
                 f"• **Timer Card Channel:** {notif_str}\n"
                 f"• **Auto-Start on Join:** `{'ON' if r.get('auto_start', 1) else 'OFF'}`\n"
-                f"• **Voice Audio Chimes:** `{'ON' if r.get('voice_alerts', 1) else 'OFF'}`\n"
+                f"• **Voice Audio Chimes (Pod mode):** `{'ON' if r.get('voice_alerts', 1) else 'OFF'}`\n"
                 f"• **Camera-Only Enforced:** `{'ON' if r.get('require_video') else 'OFF'}`\n"
                 f"• **VC Name Status:** `{'ON' if r.get('rename_channel', 1) else 'OFF'}`"
             ),
@@ -491,6 +500,38 @@ class EditPublicRoomView(discord.ui.View):
         cid = int(self.room["channel_id"])
         await self.bot.db.update_room(cid, rename_channel=0 if self.room.get("rename_channel", 1) else 1)
         await self._reload_and_edit(interaction)
+
+    @discord.ui.button(label="🔀 Mode: Individual", style=discord.ButtonStyle.primary, row=2)
+    async def toggle_mode(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        from services.timer_engine import format_vc_status_name
+        cid = int(self.room["channel_id"])
+        cur = self.room.get("timer_mode", "individual")
+        nxt = "pod" if cur == "individual" else "individual"
+        await interaction.response.defer(ephemeral=True)
+        ch = self.guild.get_channel(cid)
+        if cur == "pod":
+            await self.bot.engine.stop_to_idle(cid)
+        else:
+            for pt in await self.bot.db.get_channel_personal_timers(cid):
+                await self.bot.tracker.checkpoint_user(self.guild.id, int(pt["user_id"]), str(pt["state"]), "idle")
+                self.bot.personal._cancel_stage_task(self.guild.id, int(pt["user_id"]))
+                self.bot.personal._cancel_auto_start_task(self.guild.id, int(pt["user_id"]))
+            await self.bot.db.clear_channel_personal_timers(cid)
+        updated = await self.bot.db.update_room(cid, timer_mode=nxt)
+        if isinstance(ch, discord.VoiceChannel) and updated:
+            if updated["rename_channel"]:
+                self.bot.engine.rename_limiter.schedule_rename(ch, format_vc_status_name(updated))
+            humans = [m for m in ch.members if not m.bot]
+            if nxt == "individual":
+                for m in humans:
+                    await self.bot.personal.handle_member_joined(m, ch)
+                await self.bot.personal.refresh_room_roster(cid, repost=True)
+            else:
+                if humans:
+                    await self.bot.engine.start_room(cid, channel=ch)
+                else:
+                    await self.bot.engine.refresh_status_message(cid, repost=True, ping_members=False)
+        await self._reload_and_edit(interaction, notice=f"🔀 Room timer mode switched to **{nxt.title()}**.")
 
     @discord.ui.button(label="📌 Post / Refresh Widget", style=discord.ButtonStyle.success, row=2)
     async def post_widget(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -607,18 +648,17 @@ class PublicRoomsConfigView(discord.ui.View):
         )
         if isinstance(ch, discord.VoiceChannel):
             self.bot.engine.register_channel(ch)
+            self.bot.personal.register_channel(ch)
             humans = [m for m in ch.members if not m.bot]
             for m in humans:
                 await self.bot.tracker.handle_voice_join(self.guild.id, m.id, ch.id, room["state"])
-            if humans:
-                await self.bot.engine.start_room(ch.id, channel=ch)
-            else:
-                await self.bot.engine.refresh_status_message(ch.id, repost=True, ping_members=False)
+                await self.bot.personal.handle_member_joined(m, ch)
+            await self.bot.personal.refresh_room_roster(ch.id, repost=True)
 
         fresh = await self.bot.db.get_room(selected.id)
         view = EditPublicRoomView(self.bot, self.guild, fresh or room)
         await interaction.edit_original_response(
-            content=f"✅ Attached a `50/10` Pomodoro timer to existing VC <#{selected.id}>!",
+            content=f"✅ Attached Individual Study Hall controls to <#{selected.id}>! (Switch to Synced Pod in options below if needed.)",
             embed=view._build_embed(),
             view=view,
         )
@@ -711,6 +751,7 @@ class SetupWizardView(discord.ui.View):
         if pub_vc is None:
             pub_vc = await self.guild.create_voice_channel("Study Hall", category=category, reason="FMG Study Bot auto-setup")
         self.bot.engine.register_channel(pub_vc)
+        self.bot.personal.register_channel(pub_vc)
         if await self.bot.db.get_room(pub_vc.id) is None:
             await self.bot.db.create_room(
                 channel_id=pub_vc.id,
@@ -721,15 +762,14 @@ class SetupWizardView(discord.ui.View):
                 auto_start=True,
                 voice_alerts=True,
                 rename_channel=True,
+                timer_mode="individual",
                 is_temporary=False,
             )
             humans = [m for m in pub_vc.members if not m.bot]
             for m in humans:
                 await self.bot.tracker.handle_voice_join(self.guild.id, m.id, pub_vc.id, "idle")
-            if humans:
-                await self.bot.engine.start_room(pub_vc.id, channel=pub_vc)
-            else:
-                await self.bot.engine.refresh_status_message(pub_vc.id, repost=True, ping_members=False)
+                await self.bot.personal.handle_member_joined(m, pub_vc)
+            await self.bot.personal.refresh_room_roster(pub_vc.id, repost=True)
 
         jtc_hub = None
         if self.gs.get("jtc_hub_channel_id"):
@@ -864,3 +904,28 @@ class SetupWizardView(discord.ui.View):
         modal.exam_name.default = self.gs.get("exam_name", "FMGE")
         modal.exam_date.default = self.gs.get("exam_date") or ""
         await interaction.response.send_modal(modal)
+
+    @discord.ui.button(label="🔊 Test Chime", style=discord.ButtonStyle.secondary, row=4)
+    async def test_chime_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        target_vc: discord.VoiceChannel | None = None
+        if isinstance(interaction.user, discord.Member) and interaction.user.voice and isinstance(interaction.user.voice.channel, discord.VoiceChannel):
+            target_vc = interaction.user.voice.channel
+        if target_vc is None:
+            rooms = await self.bot.db.get_guild_rooms(self.guild.id)
+            for r in rooms:
+                ch = self.guild.get_channel(int(r["channel_id"]))
+                if isinstance(ch, discord.VoiceChannel):
+                    target_vc = ch
+                    break
+        if target_vc is None and self.guild.voice_channels:
+            target_vc = self.guild.voice_channels[0]
+        if target_vc is None:
+            await interaction.response.send_message(
+                "Create or join a Voice Channel first so I have a channel to test audio in.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, detail = await self.bot.audio.test_chime(target_vc, stage="focus")
+        prefix = "✅" if ok else "⚠️"
+        await interaction.followup.send(f"{prefix} **Voice Audio Check:** {detail}", ephemeral=True)

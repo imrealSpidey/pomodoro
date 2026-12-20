@@ -94,6 +94,8 @@ class ChannelRenameLimiter:
 def format_vc_status_name(room: dict[str, Any]) -> str:
     base = room["room_name"]
     cam = "📹 " if room.get("require_video") else ""
+    if room.get("timer_mode") == "individual":
+        return f"{cam}{base}"[:100]
     pattern = f"{room['focus_mins']}/{room['break_mins']}"
     state = room["state"]
     if state == "focus":
@@ -122,6 +124,7 @@ class TimerEngine:
         self.rename_limiter = ChannelRenameLimiter()
         self.view_factory: Callable[[dict[str, Any]], discord.ui.View] | None = None
         self.on_empty_temporary_room: Callable[[int], Awaitable[None]] | None = None
+        self.on_individual_refresh: Callable[[int, bool], Awaitable[None]] | None = None
 
         self._stage_tasks: dict[int, asyncio.Task] = {}
         self._grace_tasks: dict[int, asyncio.Task] = {}
@@ -266,6 +269,11 @@ class TimerEngine:
                 await self.db.delete_room(cid)
                 continue
 
+            if room.get("timer_mode", "individual") != "pod":
+                if room["is_temporary"] and not self._human_members(ch):
+                    self.schedule_empty_grace(cid, delay_secs=10)
+                continue
+
             humans = self._human_members(ch)
             if room["is_temporary"] and not humans:
                 self.schedule_empty_grace(cid, delay_secs=10)
@@ -320,7 +328,7 @@ class TimerEngine:
         cid = channel.id
         self._cancel_grace_task(cid)
         room = await self.db.get_room(cid)
-        if room is None:
+        if room is None or room.get("timer_mode", "individual") != "pod":
             return
         if room["state"] == "idle" and room["auto_start"]:
             await self.start_room(cid)
@@ -336,7 +344,7 @@ class TimerEngine:
         if not humans:
             delay = JTC_EMPTY_GRACE_SECS if room.get("is_temporary") else EMPTY_GRACE_SECS
             self.schedule_empty_grace(cid, delay_secs=delay)
-        else:
+        elif room.get("timer_mode", "individual") == "pod":
             await self.refresh_status_message(cid, repost=False, ping_members=False)
 
     async def start_room(
@@ -610,7 +618,8 @@ class TimerEngine:
         if room["is_temporary"]:
             lock_label = "🔒 Friends Only" if room["is_locked"] else "🔓 Open Room"
             owner_mention = f"<@{room['owner_id']}>" if room.get("owner_id") else "Host"
-            desc += f"\n**Personal Room** ({lock_label} • Host: {owner_mention})"
+            mode_label = "Synced Pod" if room.get("timer_mode", "pod") == "pod" else "Individual Timers"
+            desc += f"\n**Personal Room** ({lock_label} • {mode_label} • Host: {owner_mention})"
 
         participants: list[dict[str, Any]] = []
         lines: list[str] = []
@@ -620,8 +629,15 @@ class TimerEngine:
             prefs = await self.db.get_user_prefs(m.id)
             subj = (info.get("subject_tag") if info else prefs.get("last_subject")) or ""
             f_secs = info["focus_secs"] if info else 0
+            linked_tid = info.get("linked_task_id") if info else None
+            todo_extra = ""
+            if linked_tid:
+                lt = await self.db.get_plan_task(int(linked_tid))
+                if lt:
+                    rem_m = max(0, int(lt["total_mins"]) - (int(lt.get("logged_focus_secs", 0)) // 60))
+                    todo_extra = f" (`{rem_m}m left`)"
             participants.append({"name": m.display_name, "subject": subj, "focus_secs": f_secs})
-            subj_str = f" — `{subj}`" if subj else ""
+            subj_str = f" — `{subj}`{todo_extra}" if subj else ""
             f_str = format_seconds(f_secs) if f_secs > 0 else "just joined"
             lines.append(f"• {m.mention}{subj_str} ({f_str} focused)")
             if ping_members and prefs.get("ping_on_stage", 1):
@@ -676,6 +692,9 @@ class TimerEngine:
     ) -> None:
         room = await self.db.get_room(channel_id)
         if room is None:
+            return
+        if room.get("timer_mode", "individual") == "individual" and self.on_individual_refresh is not None:
+            await self.on_individual_refresh(channel_id, repost)
             return
         target = await self._resolve_notification_target(room)
         if target is None:
