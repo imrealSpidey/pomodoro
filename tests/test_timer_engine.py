@@ -94,7 +94,7 @@ async def test_jtc_start_posts_panel_even_before_gateway_cache_syncs(tmp_path: P
         vc.id = 888
         vc.name = "Rahul's Study"
         vc.members = []
-        vc.guild = SimpleNamespace(me=None)
+        vc.guild = SimpleNamespace(me=None, get_member=lambda uid: None)
 
         async def _send(**kwargs):
             sent_payloads.append(kwargs)
@@ -124,5 +124,110 @@ async def test_jtc_start_posts_panel_even_before_gateway_cache_syncs(tmp_path: P
         assert len(sent_payloads) == 1
         assert "<@42>" in sent_payloads[0]["content"]
         assert sent_payloads[0]["file"] is not None
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_jtc_hub_join_creates_room_starts_clock_and_cleans_up(tmp_path: Path):
+    from services.jtc_manager import JTCManager
+    from ui.timer_view import build_timer_view
+
+    db = Database(tmp_path / "jtc_full.db")
+    await db.connect()
+    try:
+        sent_payloads = []
+        new_vc = MagicMock(spec=discord.VoiceChannel)
+        new_vc.id = 999
+        new_vc.name = "Spidey's Study"
+        # Simulate HTTP response from create_voice_channel having stale empty members!
+        new_vc.members = []
+
+        async def _send(**kwargs):
+            sent_payloads.append(kwargs)
+            return SimpleNamespace(id=5555)
+
+        new_vc.send = _send
+        deleted = []
+
+        async def _noop(reason=None):
+            deleted.append(reason)
+
+        new_vc.delete = _noop
+
+        hub_vc = MagicMock(spec=discord.VoiceChannel)
+        hub_vc.id = 100
+        hub_vc.category = None
+
+        class HashableNS(SimpleNamespace):
+            __hash__ = object.__hash__
+            __eq__ = object.__eq__
+
+        guild = SimpleNamespace(
+            id=1,
+            default_role=HashableNS(id=1),
+            me=HashableNS(
+                id=9999,
+                guild_permissions=SimpleNamespace(
+                    administrator=True,
+                    manage_channels=True,
+                    move_members=True,
+                ),
+            ),
+        )
+
+        member = HashableNS(
+            id=42,
+            bot=False,
+            display_name="Spidey",
+            mention="<@42>",
+            guild=guild,
+        )
+        moved_targets = []
+
+        async def _move_to(target, reason=None):
+            moved_targets.append(target)
+
+        async def _fetch_ch(cid):
+            return new_vc if cid == 999 else None
+
+        member.move_to = _move_to
+        guild.get_member = lambda uid: member if uid == 42 else None
+        guild.get_channel = lambda cid: None
+        guild.fetch_channel = _fetch_ch
+
+        async def _create_vc(**kwargs):
+            return new_vc
+
+        guild.create_voice_channel = _create_vc
+        new_vc.guild = guild
+
+        bot = SimpleNamespace(get_channel=lambda cid: None, get_guild=lambda gid: guild if gid == 1 else None)
+        tracker = StudyTracker(db, join_debounce_secs=0)
+        audio = VoiceAudioService()
+        engine = TimerEngine(bot, db, tracker, audio)  # type: ignore[arg-type]
+        engine.view_factory = build_timer_view
+        jtc = JTCManager(bot, db, engine, tracker)  # type: ignore[arg-type]
+
+        await db.update_guild_settings(1, jtc_hub_channel_id=100, jtc_default_locked=1)
+        await jtc.handle_hub_join(member, hub_vc)
+
+        assert moved_targets == [new_vc]
+        room = await db.get_room(999)
+        assert room is not None
+        assert room["state"] == "focus"
+        # Must NOT have scheduled a bogus 5s empty grace just because HTTP new_vc.members was []!
+        assert 999 not in engine._grace_tasks
+        assert len(sent_payloads) == 1
+        assert "<@42>" in sent_payloads[0]["content"]
+        assert sent_payloads[0]["view"] is not None
+
+        # When leaving and empty, handle_member_left_room schedules 10s cleanup & cleanup_empty_room removes it
+        new_vc.members = []
+        await engine.handle_member_left_room(new_vc)
+        assert 999 in engine._grace_tasks
+        await jtc.cleanup_empty_room(999)
+        assert await db.get_room(999) is None
+        assert len(deleted) == 1
     finally:
         await db.close()

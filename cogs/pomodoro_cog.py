@@ -46,7 +46,10 @@ class PomodoroCog(commands.Cog):
             return
 
         # Enforce camera-only rooms on both channel joins and self_video toggles
-        await self.bot.video_watchdog.handle_voice_update(member, before, after)
+        try:
+            await self.bot.video_watchdog.handle_voice_update(member, before, after)
+        except Exception:
+            logger.exception("Error in video_watchdog.handle_voice_update for %s", member.id)
 
         if before.channel == after.channel:
             return
@@ -59,32 +62,38 @@ class PomodoroCog(commands.Cog):
 
         # Handle leaving old channel
         if before.channel is not None and isinstance(before.channel, discord.VoiceChannel):
-            if before.channel.id not in self.bot.jtc.creating_channels:
-                before_room = await self.bot.db.get_room(before.channel.id)
-                if before_room is not None:
-                    await self.bot.tracker.handle_voice_leave(guild.id, member.id)
-                    if before_room["is_temporary"]:
-                        await self.bot.jtc.handle_owner_leave(before.channel, member.id)
-                    await self.bot.engine.handle_member_left_room(before.channel)
+            try:
+                if before.channel.id not in self.bot.jtc.creating_channels:
+                    before_room = await self.bot.db.get_room(before.channel.id)
+                    if before_room is not None:
+                        await self.bot.tracker.handle_voice_leave(guild.id, member.id)
+                        if before_room["is_temporary"]:
+                            await self.bot.jtc.handle_owner_leave(before.channel, member.id)
+                        await self.bot.engine.handle_member_left_room(before.channel)
+            except Exception:
+                logger.exception("Error handling voice leave for %s in %s", member.id, before.channel.id)
 
         # Handle joining new channel
         if after.channel is not None and isinstance(after.channel, discord.VoiceChannel):
-            gs = await self.bot.db.get_guild_settings(guild.id)
-            hub_id = gs.get("jtc_hub_channel_id")
-            if hub_id and after.channel.id == int(hub_id):
-                await self.bot.jtc.handle_hub_join(member, after.channel)
-                return
+            try:
+                gs = await self.bot.db.get_guild_settings(guild.id)
+                hub_id = gs.get("jtc_hub_channel_id")
+                if hub_id and after.channel.id == int(hub_id):
+                    await self.bot.jtc.handle_hub_join(member, after.channel)
+                    return
 
-            if after.channel.id not in self.bot.jtc.creating_channels:
-                after_room = await self.bot.db.get_room(after.channel.id)
-                if after_room is not None:
-                    await self.bot.tracker.handle_voice_join(
-                        guild.id,
-                        member.id,
-                        after.channel.id,
-                        after_room["state"],
-                    )
-                    await self.bot.engine.handle_member_joined_room(after.channel)
+                if after.channel.id not in self.bot.jtc.creating_channels:
+                    after_room = await self.bot.db.get_room(after.channel.id)
+                    if after_room is not None:
+                        await self.bot.tracker.handle_voice_join(
+                            guild.id,
+                            member.id,
+                            after.channel.id,
+                            after_room["state"],
+                        )
+                        await self.bot.engine.handle_member_joined_room(after.channel)
+            except Exception:
+                logger.exception("Error handling voice join for %s in %s", member.id, after.channel.id)
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:

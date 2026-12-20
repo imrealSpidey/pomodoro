@@ -102,12 +102,16 @@ class StudyBot(commands.Bot):
         room_ids = {int(r["channel_id"]) for r in rooms}
 
         for guild in self.guilds:
-            await self.db.get_guild_settings(guild.id)
+            gs = await self.db.get_guild_settings(guild.id)
+            hub_id = gs.get("jtc_hub_channel_id")
             for vc in guild.voice_channels:
                 if vc.id in room_ids:
                     humans = [(guild.id, m.id) for m in vc.members if not m.bot]
                     if humans:
                         live_members_by_channel[vc.id] = humans
+                elif hub_id and vc.id == int(hub_id):
+                    for m in [m for m in vc.members if not m.bot]:
+                        await self.jtc.handle_hub_join(m, vc)
 
         await self.tracker.reconcile_on_startup(live_members_by_channel)
         await self.engine.restore_all_rooms()

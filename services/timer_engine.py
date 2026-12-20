@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 EMPTY_GRACE_SECS = 60
 JTC_EMPTY_GRACE_SECS = 10
-CARD_TICK_SECS = 60
+CARD_TICK_SECS = 15
 RENAME_WINDOW_SECS = 605  # Discord allows 2 channel renames per 10 minutes
 RENAME_MAX_IN_WINDOW = 2
 
@@ -368,6 +368,7 @@ class TimerEngine:
 
         ch = channel or await self._resolve_voice_channel(channel_id, int(room["guild_id"]))
         if isinstance(ch, discord.VoiceChannel):
+            logger.info("Started Pomodoro Focus (%sm/%sm) in VC %s (%s)", room["focus_mins"], room["break_mins"], ch.name, ch.id)
             if room["rename_channel"]:
                 self.rename_limiter.schedule_rename(ch, format_vc_status_name(room))
             if room["voice_alerts"]:
@@ -400,7 +401,7 @@ class TimerEngine:
             )
             assert room is not None
 
-        ch = self.bot.get_channel(channel_id)
+        ch = await self._resolve_voice_channel(channel_id, int(room["guild_id"]))
         if isinstance(ch, discord.VoiceChannel) and room["rename_channel"]:
             self.rename_limiter.schedule_rename(ch, format_vc_status_name(room))
         await self.refresh_status_message(channel_id, repost=False, ping_members=False)
@@ -428,7 +429,7 @@ class TimerEngine:
             assert room is not None
             self._schedule_stage_wait(channel_id, ends_at)
 
-        ch = self.bot.get_channel(channel_id)
+        ch = await self._resolve_voice_channel(channel_id, int(room["guild_id"]))
         if isinstance(ch, discord.VoiceChannel) and room["rename_channel"]:
             self.rename_limiter.schedule_rename(ch, format_vc_status_name(room))
         await self.refresh_status_message(channel_id, repost=False, ping_members=False)
@@ -454,7 +455,7 @@ class TimerEngine:
             )
             assert room is not None
 
-        ch = self.bot.get_channel(channel_id)
+        ch = await self._resolve_voice_channel(channel_id, int(room["guild_id"]))
         if isinstance(ch, discord.VoiceChannel) and room["rename_channel"]:
             self.rename_limiter.schedule_rename(ch, format_vc_status_name(room))
         await self.refresh_status_message(channel_id, repost=False, ping_members=False)
@@ -474,7 +475,7 @@ class TimerEngine:
         if room["state"] in ("focus", "break", "paused"):
             await self.start_room(channel_id)
         else:
-            ch = self.bot.get_channel(channel_id)
+            ch = await self._resolve_voice_channel(channel_id, int(room["guild_id"]))
             if isinstance(ch, discord.VoiceChannel) and room["rename_channel"]:
                 self.rename_limiter.schedule_rename(ch, format_vc_status_name(room))
             await self.refresh_status_message(channel_id, repost=False, ping_members=False)
@@ -485,7 +486,7 @@ class TimerEngine:
             room = await self.db.get_room(channel_id)
             if room is None:
                 return
-            ch = self.bot.get_channel(channel_id)
+            ch = await self._resolve_voice_channel(channel_id, int(room["guild_id"]))
             if not isinstance(ch, discord.VoiceChannel):
                 return
             humans = self._human_members(ch)
@@ -561,6 +562,10 @@ class TimerEngine:
         cid = int(room["channel_id"])
         ch = await self._resolve_voice_channel(cid, int(room["guild_id"]))
         humans = self._human_members(ch) if isinstance(ch, discord.VoiceChannel) else []
+        if not humans and welcome_owner_id is not None and isinstance(ch, discord.VoiceChannel):
+            owner_m = ch.guild.get_member(welcome_owner_id)
+            if owner_m is not None and not owner_m.bot:
+                humans = [owner_m]
         now = utc_now()
 
         state = room["state"]
@@ -694,7 +699,10 @@ class TimerEngine:
                     view=payload["view"],
                 )
                 return
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            except discord.NotFound:
+                repost = True
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                logger.warning("Could not edit Pomodoro card %s in %s (%s); reposting", last_msg_id, getattr(target, "id", None), exc)
                 repost = True
 
         if last_msg_id:

@@ -40,11 +40,6 @@ class JTCManager:
                     except discord.HTTPException:
                         pass
 
-        me = guild.me
-        if me is None or not guild.me.guild_permissions.manage_channels:
-            logger.warning("Missing Manage Channels permission to create JTC VC in guild %s", guild.id)
-            return
-
         locked_by_default = bool(gs.get("jtc_default_locked", 1))
         category: discord.CategoryChannel | None = None
         if gs.get("jtc_category_id"):
@@ -54,18 +49,34 @@ class JTCManager:
         if category is None:
             category = hub_channel.category
 
+        me = guild.me
+        base_perms = category.permissions_for(me) if (me and category) else (me.guild_permissions if me else None)
+        if me is None or base_perms is None or not base_perms.manage_channels:
+            logger.warning("Missing Manage Channels permission to create JTC VC in guild %s", guild.id)
+            await self._notify_jtc_error(
+                guild,
+                hub_channel,
+                "⚠️ I need the **Manage Channels** permission to create personal study rooms!",
+            )
+            return
+
+        if not base_perms.move_members:
+            logger.warning("Missing Move Members permission for JTC in guild %s", guild.id)
+            await self._notify_jtc_error(
+                guild,
+                hub_channel,
+                "⚠️ I need the **Move Members** permission to move you into your personal study room!",
+            )
+            return
+
+        # Only include permissions in `me`'s overwrite that `me` actually holds to avoid 403 errors
+        me_overwrite_kwargs: dict[str, bool] = {"view_channel": True, "connect": True}
+        for perm_name in ("speak", "manage_channels", "move_members", "send_messages", "embed_links", "attach_files", "manage_messages"):
+            if base_perms.administrator or getattr(base_perms, perm_name, False):
+                me_overwrite_kwargs[perm_name] = True
+
         overwrites: dict[discord.Role | discord.Member, discord.PermissionOverwrite] = {
-            me: discord.PermissionOverwrite(
-                view_channel=True,
-                connect=True,
-                speak=True,
-                manage_channels=True,
-                move_members=True,
-                send_messages=True,
-                embed_links=True,
-                attach_files=True,
-                manage_messages=True,
-            ),
+            me: discord.PermissionOverwrite(**me_overwrite_kwargs),
             member: discord.PermissionOverwrite(
                 view_channel=True,
                 connect=True,
@@ -89,6 +100,11 @@ class JTCManager:
             )
         except discord.HTTPException as exc:
             logger.warning("Failed to create JTC VC for %s: %s", member.id, exc)
+            await self._notify_jtc_error(
+                guild,
+                hub_channel,
+                f"⚠️ Could not create your personal study room (`{exc}`). Check my **Manage Channels** permission.",
+            )
             return
 
         self.creating_channels.add(new_vc.id)
@@ -109,21 +125,38 @@ class JTCManager:
             )
             try:
                 await member.move_to(new_vc, reason="Moving into personal study room")
-            except discord.HTTPException:
-                # Member disconnected before move completed; clean up immediately
+            except discord.HTTPException as exc:
+                logger.warning("Failed to move %s into JTC VC %s: %s", member.id, new_vc.id, exc)
                 await self.db.delete_room(new_vc.id)
                 try:
-                    await new_vc.delete(reason="Owner disconnected before joining JTC room")
+                    await new_vc.delete(reason="Owner could not be moved into JTC room")
                 except discord.HTTPException:
                     pass
                 return
 
+            logger.info("Created JTC personal study VC %s (%s) for %s", new_vc.name, new_vc.id, member.display_name)
             await self.tracker.handle_voice_join(guild.id, member.id, new_vc.id, "idle")
             await self.engine.start_room(new_vc.id, channel=new_vc, welcome_owner_id=member.id)
-            if not any(not m.bot for m in new_vc.members):
-                self.engine.schedule_empty_grace(new_vc.id, delay_secs=5)
         finally:
             self.creating_channels.discard(new_vc.id)
+
+    async def _notify_jtc_error(
+        self,
+        guild: discord.Guild,
+        hub_channel: discord.VoiceChannel,
+        message: str,
+    ) -> None:
+        gs = await self.db.get_guild_settings(guild.id)
+        for cid in (hub_channel.id, gs.get("planner_channel_id"), gs.get("checkin_channel_id")):
+            if not cid:
+                continue
+            ch = guild.get_channel(int(cid))
+            if ch is not None and guild.me and ch.permissions_for(guild.me).send_messages:
+                try:
+                    await ch.send(message)
+                    return
+                except discord.HTTPException:
+                    pass
 
     async def set_allowed_friends(
         self,

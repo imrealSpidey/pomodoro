@@ -209,6 +209,7 @@ class AddPublicRoomModal(discord.ui.Modal, title="Add Public Pomodoro Voice Chan
         await interaction.response.defer(ephemeral=True)
         disp_name = f"📹 {name}" if require_video else name
         vc = await self.guild.create_voice_channel(name=disp_name[:100], category=cat, reason="Added public Pomodoro study room")
+        self.bot.engine.register_channel(vc)
         await self.bot.db.create_room(
             channel_id=vc.id,
             guild_id=self.guild.id,
@@ -246,11 +247,26 @@ async def build_setup_embed(bot: StudyBot, guild: discord.Guild) -> discord.Embe
     exempt_rid = gs.get("video_exempt_role_id")
     exempt_str = f"<@&{exempt_rid}>" if exempt_rid else "`None`"
 
+    missing_perms: list[str] = []
+    if guild.me is not None:
+        gp = guild.me.guild_permissions
+        checks = [
+            ("Manage Channels", gp.manage_channels),
+            ("Move Members", gp.move_members),
+            ("Send Messages", gp.send_messages),
+            ("Embed Links", gp.embed_links),
+            ("Attach Files", gp.attach_files),
+            ("Manage Messages", gp.manage_messages),
+            ("Connect", gp.connect),
+            ("Speak", gp.speak),
+        ]
+        missing_perms = [lbl for lbl, ok in checks if not ok]
+
     embed = discord.Embed(
         title=f"⚙️ Study Bot Setup — {guild.name}",
         description=(
-            "Use **⚡ Quick Auto-Setup** to create a clean minimal channel layout in one click, "
-            "or pick your existing channels below."
+            "Use **⚡ Quick Auto-Setup** to create/link a clean minimal channel layout in one click, "
+            "or use **📚 Public Study VCs** and the dropdowns below to select **existing** channels."
         ),
         colour=discord.Colour.blurple(),
     )
@@ -270,6 +286,12 @@ async def build_setup_embed(bot: StudyBot, guild: discord.Guild) -> discord.Embe
         ),
         inline=False,
     )
+    if missing_perms:
+        embed.add_field(
+            name="⚠️ Missing Bot Permissions",
+            value="Please grant these in Server Settings → Roles: `" + "`, `".join(missing_perms) + "`",
+            inline=False,
+        )
     return embed
 
 
@@ -685,7 +707,11 @@ class SetupWizardView(discord.ui.View):
             if isinstance(ch, discord.VoiceChannel):
                 pub_vc = ch
         if pub_vc is None:
+            pub_vc = discord.utils.get(self.guild.voice_channels, name="Study Hall")
+        if pub_vc is None:
             pub_vc = await self.guild.create_voice_channel("Study Hall", category=category, reason="FMG Study Bot auto-setup")
+        self.bot.engine.register_channel(pub_vc)
+        if await self.bot.db.get_room(pub_vc.id) is None:
             await self.bot.db.create_room(
                 channel_id=pub_vc.id,
                 guild_id=self.guild.id,
@@ -697,13 +723,21 @@ class SetupWizardView(discord.ui.View):
                 rename_channel=True,
                 is_temporary=False,
             )
-            await self.bot.engine.refresh_status_message(pub_vc.id, repost=True, ping_members=False)
+            humans = [m for m in pub_vc.members if not m.bot]
+            for m in humans:
+                await self.bot.tracker.handle_voice_join(self.guild.id, m.id, pub_vc.id, "idle")
+            if humans:
+                await self.bot.engine.start_room(pub_vc.id, channel=pub_vc)
+            else:
+                await self.bot.engine.refresh_status_message(pub_vc.id, repost=True, ping_members=False)
 
         jtc_hub = None
         if self.gs.get("jtc_hub_channel_id"):
             ch = self.guild.get_channel(int(self.gs["jtc_hub_channel_id"]))
             if isinstance(ch, discord.VoiceChannel):
                 jtc_hub = ch
+        if jtc_hub is None:
+            jtc_hub = discord.utils.get(self.guild.voice_channels, name="➕ Create Study Room")
         if jtc_hub is None:
             jtc_hub = await self.guild.create_voice_channel("➕ Create Study Room", category=category, reason="FMG Study Bot auto-setup")
 
@@ -715,6 +749,10 @@ class SetupWizardView(discord.ui.View):
             planner_channel_id=planner_ch.id,
             default_pomodoro_channel_id=pub_vc.id,
         )
+
+        # If someone is already sitting in the newly linked JTC hub, create their room now
+        for m in [m for m in jtc_hub.members if not m.bot]:
+            await self.bot.jtc.handle_hub_join(m, jtc_hub)
 
         # Post the pinned hub panel cleanly
         await planner_ch.send(embed=build_pinned_hub_embed(self.guild.name), view=build_pinned_hub_view())
@@ -771,11 +809,19 @@ class SetupWizardView(discord.ui.View):
     async def select_jtc(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect) -> None:
         ch = select.values[0]
         cat_id = ch.category_id if hasattr(ch, "category_id") else None
+        # Ensure the JTC hub isn't also registered as a public Pomodoro room
+        if await self.bot.db.get_room(ch.id) is not None:
+            self.bot.engine.cleanup_room_runtime(ch.id)
+            await self.bot.db.delete_room(ch.id)
         await self.bot.db.update_guild_settings(
             self.guild.id,
             jtc_hub_channel_id=ch.id,
             jtc_category_id=cat_id,
         )
+        resolved = self.guild.get_channel(ch.id)
+        if isinstance(resolved, discord.VoiceChannel):
+            for m in [m for m in resolved.members if not m.bot]:
+                await self.bot.jtc.handle_hub_join(m, resolved)
         await self._refresh(interaction, notice=f"➕ Join-to-Create Hub set to <#{ch.id}>.")
 
     @discord.ui.select(
