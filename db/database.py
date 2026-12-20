@@ -673,6 +673,25 @@ class Database:
     async def delete_plan_task(self, task_id: int) -> None:
         await self.execute("DELETE FROM plan_tasks WHERE id = ?", (task_id,))
 
+    async def clear_plan_tasks(self, plan_id: int) -> None:
+        await self.execute("DELETE FROM plan_tasks WHERE plan_id = ?", (plan_id,))
+        await self.execute("UPDATE daily_plans SET is_generated = 0 WHERE id = ?", (plan_id,))
+
+    async def reset_plan_tasks_to_draft(self, plan_id: int) -> None:
+        await self.execute(
+            """
+            UPDATE plan_tasks
+            SET status = 'pending',
+                scheduled_start = NULL,
+                scheduled_end = NULL,
+                late_reminder_sent = 0,
+                completed_at = NULL
+            WHERE plan_id = ?
+            """,
+            (plan_id,),
+        )
+        await self.execute("UPDATE daily_plans SET is_generated = 0 WHERE id = ?", (plan_id,))
+
     async def get_pending_tasks_for_late_check(self, guild_id: int, plan_date: str) -> list[dict[str, Any]]:
         return await self.fetchall(
             """
@@ -734,6 +753,9 @@ class Database:
             "SELECT * FROM mcq_results WHERE plan_task_id = ? ORDER BY id DESC LIMIT 1",
             (plan_task_id,),
         )
+
+    async def delete_mcq_result(self, result_id: int) -> None:
+        await self.execute("DELETE FROM mcq_results WHERE id = ?", (result_id,))
 
     async def get_user_mcq_summary(
         self,

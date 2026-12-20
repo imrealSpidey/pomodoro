@@ -284,7 +284,7 @@ async def build_planner_embed(
             draft_lines.append(f"`{idx}.` {icon} **{t['title']}** — {detail}")
         if draft_lines:
             embed.add_field(
-                name="📝 Draft Agenda (Tap ✨ Generate to time-block)",
+                name="📝 Draft Agenda (Tap ✨ Generate to pick Start Time & time-block)",
                 value="\n".join(draft_lines[:12]),
                 inline=False,
             )
@@ -293,7 +293,14 @@ async def build_planner_embed(
         def_lines = [f"⏭️ {t['title']}" for t in deferred_tasks[:5]]
         embed.add_field(name="Moved to Tomorrow", value="\n".join(def_lines), inline=False)
 
-    embed.set_footer(text="Tap '✅ Done Next' as you finish blocks, or use the dropdown below to manage any task.")
+    if done_tasks:
+        embed.set_footer(
+            text="Made a mistake? Pick any ✅ task in 'Manage a task' to Undo, or tap '🗑️ Reset / Clear'."
+        )
+    else:
+        embed.set_footer(
+            text="Tap '✅ Mark Next Done' to check off blocks, '⏰ Start / Rebalance' to shift start time, or '🗑️ Reset / Clear'."
+        )
     return embed, plan, tasks, prefs
 
 
@@ -318,6 +325,254 @@ async def open_planner_for_user(
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
+async def _reopen_task_to_pending(
+    bot: StudyBot,
+    guild_id: int,
+    user_id: int,
+    task: dict[str, Any],
+    delete_mcq_result_id: int | None = None,
+) -> None:
+    if delete_mcq_result_id is not None:
+        await bot.db.delete_mcq_result(int(delete_mcq_result_id))
+    await bot.db.update_plan_task(
+        int(task["id"]),
+        status="pending",
+        completed_at=None,
+        late_reminder_sent=0,
+    )
+    p_row = await bot.db.fetchone("SELECT * FROM daily_plans WHERE id = ?", (task["plan_id"],))
+    if p_row and p_row["is_generated"]:
+        all_tasks = await bot.db.get_plan_tasks(int(p_row["id"]))
+        prefs = await bot.db.get_user_prefs(user_id)
+        await _sync_plan_schedule_to_db(bot, guild_id, user_id, p_row, all_tasks, prefs)
+
+
+def _rounded_offset_hhmm(tz_name: str, offset_mins: int = 0) -> str:
+    tz = ZoneInfo(tz_name)
+    now_local = utc_now().astimezone(tz) + timedelta(minutes=offset_mins)
+    rem = (5 - (now_local.minute % 5)) % 5
+    rounded = (now_local + timedelta(minutes=rem)).replace(second=0, microsecond=0)
+    return f"{rounded.hour:02d}:{rounded.minute:02d}"
+
+
+class ConfirmCompleteTaskView(discord.ui.View):
+    def __init__(self, bot: StudyBot, guild_id: int, user_id: int, task: dict[str, Any], day_offset: int):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.task = task
+        self.day_offset = day_offset
+
+    @discord.ui.button(label="✅ Yes, Mark Complete", style=discord.ButtonStyle.success, row=0)
+    async def confirm_done(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        fresh = await self.bot.db.get_plan_task(int(self.task["id"]))
+        if fresh is None:
+            await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+            return
+        await _complete_task_flow(self.bot, interaction, self.guild_id, self.user_id, fresh, self.day_offset)
+
+    @discord.ui.button(label="← Cancel, Keep in Plan", style=discord.ButtonStyle.secondary, row=0)
+    async def cancel_done(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+
+
+class PostCustomCompleteView(discord.ui.View):
+    def __init__(self, bot: StudyBot, guild_id: int, user_id: int, task: dict[str, Any], day_offset: int):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.task = task
+        self.day_offset = day_offset
+
+    @discord.ui.button(label="↩️ Undo (Mark Incomplete)", style=discord.ButtonStyle.danger, row=0)
+    async def undo_complete(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await _reopen_task_to_pending(self.bot, self.guild_id, self.user_id, self.task)
+        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+
+    @discord.ui.button(label="← Back to My Plan", style=discord.ButtonStyle.secondary, row=0)
+    async def back_plan(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+
+
+class ChooseStartTimeView(discord.ui.View):
+    def __init__(
+        self,
+        bot: StudyBot,
+        guild_id: int,
+        user_id: int,
+        plan: dict[str, Any],
+        prefs: dict[str, Any],
+        tz_name: str,
+        day_offset: int,
+        mode: str = "set",
+    ):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.plan = plan
+        self.prefs = prefs
+        self.tz_name = tz_name
+        self.day_offset = day_offset
+        self.mode = mode  # "generate" or "set"
+        self._build_buttons()
+
+    def _build_buttons(self) -> None:
+        if self.day_offset == 0:
+            presets = [
+                ("⚡ Now", _rounded_offset_hhmm(self.tz_name, 0), discord.ButtonStyle.success),
+                ("🕒 +15m", _rounded_offset_hhmm(self.tz_name, 15), discord.ButtonStyle.primary),
+                ("🕒 +30m", _rounded_offset_hhmm(self.tz_name, 30), discord.ButtonStyle.primary),
+                ("🕒 +1h", _rounded_offset_hhmm(self.tz_name, 60), discord.ButtonStyle.primary),
+            ]
+        else:
+            wake_hhmm = self.prefs.get("wake_time", "06:00")
+            presets = [
+                ("🌅 Wake", wake_hhmm, discord.ButtonStyle.success),
+                ("🕖 7:00 AM", "07:00", discord.ButtonStyle.primary),
+                ("🕗 8:00 AM", "08:00", discord.ButtonStyle.primary),
+                ("🕘 9:00 AM", "09:00", discord.ButtonStyle.primary),
+            ]
+
+        for prefix, hhmm, style in presets:
+            lbl = f"{prefix} ({format_hhmm_12h(hhmm)})" if "(" not in prefix and ":" not in prefix else prefix
+            if prefix in ("⚡ Now", "🕒 +15m", "🕒 +30m", "🕒 +1h", "🌅 Wake"):
+                lbl = f"{prefix} ({format_hhmm_12h(hhmm)})"
+            btn = discord.ui.Button(label=lbl[:80], style=style, row=0)
+
+            async def _preset_cb(inter: discord.Interaction, chosen_hhmm: str = hhmm) -> None:
+                await self._apply_start_hhmm(inter, chosen_hhmm)
+
+            btn.callback = _preset_cb
+            self.add_item(btn)
+
+        # If in generate mode and user already picked a start time differing from first preset, allow keeping it
+        if self.mode == "generate" and self.plan.get("start_time") and self.plan["start_time"] != presets[0][1]:
+            cur_hhmm = self.plan["start_time"]
+            keep_btn = discord.ui.Button(
+                label=f"✅ Keep {format_hhmm_12h(cur_hhmm)} & Generate",
+                style=discord.ButtonStyle.success,
+                row=1,
+            )
+
+            async def _keep_cb(inter: discord.Interaction, chosen_hhmm: str = cur_hhmm) -> None:
+                await self._apply_start_hhmm(inter, chosen_hhmm)
+
+            keep_btn.callback = _keep_cb
+            self.add_item(keep_btn)
+
+        custom_btn = discord.ui.Button(label="⌨️ Pick Custom Time...", style=discord.ButtonStyle.secondary, row=1)
+        custom_btn.callback = self._custom_cb
+        self.add_item(custom_btn)
+
+        back_btn = discord.ui.Button(label="← Cancel / Back", style=discord.ButtonStyle.secondary, row=1)
+        back_btn.callback = self._back_cb
+        self.add_item(back_btn)
+
+    async def _apply_start_hhmm(self, interaction: discord.Interaction, hhmm: str) -> None:
+        fresh_plan = await self.bot.db.get_daily_plan(self.guild_id, self.user_id, self.plan["plan_date"])
+        if fresh_plan is None:
+            await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+            return
+
+        await self.bot.db.update_daily_plan(int(fresh_plan["id"]), start_time=hhmm)
+        fresh_plan = await self.bot.db.get_daily_plan(self.guild_id, self.user_id, self.plan["plan_date"]) or fresh_plan
+        tasks = await self.bot.db.get_plan_tasks(int(fresh_plan["id"]))
+        prefs = await self.bot.db.get_user_prefs(self.user_id)
+
+        if self.mode == "generate" or fresh_plan["is_generated"]:
+            await _sync_plan_schedule_to_db(
+                self.bot, self.guild_id, self.user_id, fresh_plan, tasks, prefs, start_hhmm=hhmm
+            )
+        else:
+            # Also update planned_start_at for morning check-in even while still in draft
+            tz = ZoneInfo(self.tz_name)
+            gs = await self.bot.db.get_guild_settings(self.guild_id)
+            plan_d = date.fromisoformat(fresh_plan["plan_date"])
+            s_h, s_m = map(int, hhmm.split(":", 1))
+            start_local = datetime(plan_d.year, plan_d.month, plan_d.day, s_h, s_m, tzinfo=tz)
+            if s_h < int(gs["day_reset_hour"]):
+                start_local += timedelta(days=1)
+            await self.bot.db.try_create_checkin(self.guild_id, self.user_id, fresh_plan["plan_date"])
+            await self.bot.db.update_checkin(
+                self.guild_id,
+                self.user_id,
+                fresh_plan["plan_date"],
+                planned_start_at=start_local.astimezone(ZoneInfo("UTC")).isoformat(),
+                start_reminder_sent=0,
+            )
+
+        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+
+    async def _custom_cb(self, interaction: discord.Interaction) -> None:
+        from ui.modals import StartTimeModal
+
+        async def _after(sub_inter: discord.Interaction, hhmm: str) -> None:
+            fresh_plan = await self.bot.db.get_daily_plan(self.guild_id, self.user_id, self.plan["plan_date"])
+            if fresh_plan and (self.mode == "generate" or fresh_plan["is_generated"]):
+                tasks = await self.bot.db.get_plan_tasks(int(fresh_plan["id"]))
+                prefs = await self.bot.db.get_user_prefs(self.user_id)
+                await _sync_plan_schedule_to_db(
+                    self.bot, self.guild_id, self.user_id, fresh_plan, tasks, prefs, start_hhmm=hhmm
+                )
+            await open_planner_for_user(self.bot, sub_inter, day_offset=self.day_offset, edit_existing=True)
+
+        await interaction.response.send_modal(
+            StartTimeModal(self.bot, self.guild_id, self.plan["plan_date"], _after)
+        )
+
+    async def _back_cb(self, interaction: discord.Interaction) -> None:
+        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+
+
+class ConfirmResetPlanView(discord.ui.View):
+    def __init__(
+        self,
+        bot: StudyBot,
+        guild_id: int,
+        user_id: int,
+        plan: dict[str, Any],
+        tasks: list[dict[str, Any]],
+        day_offset: int,
+    ):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.plan = plan
+        self.tasks = tasks
+        self.day_offset = day_offset
+        if not tasks:
+            self.reset_draft_btn.disabled = True
+            if not plan.get("is_generated"):
+                self.confirm_clear_btn.disabled = True
+
+    @discord.ui.button(label="🗑️ YES, DELETE ALL & CLEAR", style=discord.ButtonStyle.danger, row=0)
+    async def confirm_clear_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.bot.db.clear_plan_tasks(int(self.plan["id"]))
+        checkin = await self.bot.db.get_daily_checkin(self.guild_id, self.user_id, self.plan["plan_date"])
+        if checkin is not None:
+            await self.bot.db.update_checkin(
+                self.guild_id,
+                self.user_id,
+                self.plan["plan_date"],
+                planned_start_at=None,
+                start_reminder_sent=0,
+            )
+        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+
+    @discord.ui.button(label="🔄 Reset to Draft (Keep Tasks)", style=discord.ButtonStyle.primary, row=0)
+    async def reset_draft_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.bot.db.reset_plan_tasks_to_draft(int(self.plan["id"]))
+        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+
+    @discord.ui.button(label="← Cancel, Keep My Plan", style=discord.ButtonStyle.success, row=0)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+
+
 class PostVideoCompleteView(discord.ui.View):
     def __init__(self, bot: StudyBot, guild_id: int, user_id: int, task: dict[str, Any], day_offset: int):
         super().__init__(timeout=180)
@@ -326,6 +581,7 @@ class PostVideoCompleteView(discord.ui.View):
         self.user_id = user_id
         self.task = task
         self.day_offset = day_offset
+        self.created_tmrw_task_id: int | None = None
 
     @discord.ui.button(label="🔁 Add 20m Notes Revision Tomorrow", style=discord.ButtonStyle.primary)
     async def add_tomorrow_rev(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -340,7 +596,7 @@ class PostVideoCompleteView(discord.ui.View):
             start_time=prefs.get("wake_time", "06:00"),
             target_bedtime="22:00",
         )
-        await self.bot.db.add_plan_task(
+        tmrw_task = await self.bot.db.add_plan_task(
             plan_id=int(tmrw_plan["id"]),
             task_type="custom",
             title=f"Quick Notes Revision: {self.task['title'][:55]}",
@@ -348,9 +604,17 @@ class PostVideoCompleteView(discord.ui.View):
             estimated_study_mins=20,
             total_mins=20,
         )
+        self.created_tmrw_task_id = int(tmrw_task["id"])
         button.disabled = True
         button.label = "✅ Added 20m Revision to Tomorrow"
         await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(label="↩️ Undo (Mark Incomplete)", style=discord.ButtonStyle.danger)
+    async def undo_complete(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.created_tmrw_task_id is not None:
+            await self.bot.db.delete_plan_task(self.created_tmrw_task_id)
+        await _reopen_task_to_pending(self.bot, self.guild_id, self.user_id, self.task)
+        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
 
     @discord.ui.button(label="← Back to My Plan", style=discord.ButtonStyle.secondary)
     async def back_plan(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -384,6 +648,8 @@ class PostQBankCompleteView(discord.ui.View):
             )
             self.clear_items()
             self.add_item(self.share_score)
+            self.add_item(self.undo_complete)
+            self.back_plan.label = "← Back to Plan"
             self.add_item(self.back_plan)
             self.share_score.disabled = False
             await sub_inter.response.edit_message(embed=embed, view=self)
@@ -407,6 +673,14 @@ class PostQBankCompleteView(discord.ui.View):
         )
         await interaction.response.send_message(embed=embed, ephemeral=False)
 
+    @discord.ui.button(label="↩️ Undo (Mark Incomplete)", style=discord.ButtonStyle.danger)
+    async def undo_complete(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        del_id = int(self.logged_result["id"]) if self.logged_result else None
+        await _reopen_task_to_pending(
+            self.bot, self.guild_id, self.user_id, self.task, delete_mcq_result_id=del_id
+        )
+        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+
     @discord.ui.button(label="⏭️ Skip & Back to Plan", style=discord.ButtonStyle.secondary)
     async def back_plan(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
@@ -420,16 +694,26 @@ class TaskActionView(discord.ui.View):
         self.user_id = user_id
         self.task = task
         self.day_offset = day_offset
+        self._is_reopen = task["status"] in ("done", "deferred")
+        if self._is_reopen:
+            self.mark_done.label = "↩️ Undo / Reopen Task"
+            self.mark_done.style = discord.ButtonStyle.primary
+        if task["status"] == "deferred":
+            self.defer_tomorrow.disabled = True
         if task["task_type"] != "qbank":
             self.add_review.label = "➕ Add 15m Buffer"
 
     @discord.ui.button(label="✅ Mark Done", style=discord.ButtonStyle.success, row=0)
     async def mark_done(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self._is_reopen:
+            await _reopen_task_to_pending(self.bot, self.guild_id, self.user_id, self.task)
+            await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+            return
         await _complete_task_flow(self.bot, interaction, self.guild_id, self.user_id, self.task, self.day_offset)
 
     @discord.ui.button(label="▶️ Mark In Progress", style=discord.ButtonStyle.primary, row=0)
     async def mark_in_progress(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self.bot.db.update_plan_task(int(self.task["id"]), status="in_progress")
+        await self.bot.db.update_plan_task(int(self.task["id"]), status="in_progress", completed_at=None)
         await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
 
     @discord.ui.button(label="➕ Add 15m Doubt Review", style=discord.ButtonStyle.secondary, row=0)
@@ -481,11 +765,25 @@ class TaskActionView(discord.ui.View):
             total_mins=int(t.get("total_mins", 0)),
         )
         await self.bot.db.update_plan_task(int(t["id"]), status="deferred")
+        p_row = await self.bot.db.fetchone("SELECT * FROM daily_plans WHERE id = ?", (t["plan_id"],))
+        if p_row and p_row["is_generated"]:
+            rem_tasks = await self.bot.db.get_plan_tasks(int(p_row["id"]))
+            if any(rt["status"] in ("pending", "in_progress") for rt in rem_tasks):
+                await _sync_plan_schedule_to_db(self.bot, self.guild_id, self.user_id, p_row, rem_tasks, prefs)
         await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
 
     @discord.ui.button(label="🗑️ Delete", style=discord.ButtonStyle.danger, row=1)
     async def delete_task(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        plan_id = int(self.task["plan_id"])
         await self.bot.db.delete_plan_task(int(self.task["id"]))
+        p_row = await self.bot.db.fetchone("SELECT * FROM daily_plans WHERE id = ?", (plan_id,))
+        if p_row and p_row["is_generated"]:
+            rem_tasks = await self.bot.db.get_plan_tasks(plan_id)
+            if not rem_tasks:
+                await self.bot.db.update_daily_plan(plan_id, is_generated=0)
+            elif any(rt["status"] in ("pending", "in_progress") for rt in rem_tasks):
+                prefs = await self.bot.db.get_user_prefs(self.user_id)
+                await _sync_plan_schedule_to_db(self.bot, self.guild_id, self.user_id, p_row, rem_tasks, prefs)
         await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
 
     @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary, row=1)
@@ -525,7 +823,16 @@ async def _complete_task_flow(
         view = PostVideoCompleteView(bot, guild_id, user_id, task, day_offset)
         await interaction.response.edit_message(embed=embed, view=view)
     else:
-        await open_planner_for_user(bot, interaction, day_offset=day_offset, edit_existing=True)
+        embed = discord.Embed(
+            title=f"✅ Completed: {task['title']}",
+            description=(
+                f"Checked off **{task['title']}** ({format_minutes(int(task['total_mins']))})!\n"
+                "Clicked by mistake? Tap **Undo** below, or head back to your timetable."
+            ),
+            colour=discord.Colour.green(),
+        )
+        view = PostCustomCompleteView(bot, guild_id, user_id, task, day_offset)
+        await interaction.response.edit_message(embed=embed, view=view)
 
 
 def build_routine_embed(prefs: dict[str, Any]) -> discord.Embed:
@@ -711,7 +1018,8 @@ class PlannerView(discord.ui.View):
         pending_or_active = [t for t in self.tasks if t["status"] in ("pending", "in_progress")]
         self.done_next_btn.disabled = len(pending_or_active) == 0
         self.generate_btn.disabled = len(pending_or_active) == 0
-        self.rebalance_btn.disabled = len(pending_or_active) == 0
+        self.generate_btn.label = "✨ Regenerate" if self.plan["is_generated"] else "✨ Generate"
+        self.reset_plan_btn.disabled = len(self.tasks) == 0 and not self.plan["is_generated"]
         self.toggle_day_btn.label = "📆 Plan Tomorrow" if self.day_offset == 0 else "📅 Back to Today"
 
         # Task select menu (Row 1) — only include when tasks exist
@@ -769,7 +1077,7 @@ class PlannerView(discord.ui.View):
 
         await interaction.response.send_modal(CustomTaskModal(self.bot, int(self.plan["id"]), _after))
 
-    @discord.ui.button(label="✅ Done Next", style=discord.ButtonStyle.success, row=0)
+    @discord.ui.button(label="✅ Mark Next Done", style=discord.ButtonStyle.success, row=0)
     async def done_next_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         tasks = await self.bot.db.get_plan_tasks(int(self.plan["id"]))
         nxt = next((t for t in tasks if t["status"] == "in_progress"), None)
@@ -778,14 +1086,52 @@ class PlannerView(discord.ui.View):
         if nxt is None:
             await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
             return
-        await _complete_task_flow(self.bot, interaction, self.guild_id, self.user_id, nxt, self.day_offset)
+        type_icon = {"video": "🎬", "qbank": "📝", "custom": "📖"}.get(nxt["task_type"], "📌")
+        embed = discord.Embed(
+            title="❓ Mark This Task as Complete?",
+            description=(
+                f"You are about to check off:\n\n"
+                f"{type_icon} **{nxt['title']}** *({format_minutes(int(nxt['total_mins']))})*\n\n"
+                "No changes have been saved yet. Confirm below if you finished it, or tap **Cancel** to keep it on your timetable."
+            ),
+            colour=discord.Colour.gold(),
+        )
+        view = ConfirmCompleteTaskView(self.bot, self.guild_id, self.user_id, nxt, self.day_offset)
+        await interaction.response.edit_message(embed=embed, view=view)
 
     @discord.ui.button(label="✨ Generate", style=discord.ButtonStyle.success, row=0)
     async def generate_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         tasks = await self.bot.db.get_plan_tasks(int(self.plan["id"]))
         prefs = await self.bot.db.get_user_prefs(self.user_id)
-        await _sync_plan_schedule_to_db(self.bot, self.guild_id, self.user_id, self.plan, tasks, prefs)
-        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+        fresh_plan = await self.bot.db.get_daily_plan(self.guild_id, self.user_id, self.plan["plan_date"]) or self.plan
+        if fresh_plan["is_generated"]:
+            await _sync_plan_schedule_to_db(self.bot, self.guild_id, self.user_id, fresh_plan, tasks, prefs)
+            await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+            return
+
+        gs = await self.bot.db.get_guild_settings(self.guild_id)
+        pending_mins = sum(int(t["total_mins"]) for t in tasks if t["status"] in ("pending", "in_progress"))
+        day_name = "Today" if self.day_offset == 0 else "Tomorrow"
+        embed = discord.Embed(
+            title=f"⏰ When Will You Start {day_name}'s Schedule?",
+            description=(
+                f"You have **{format_minutes(pending_mins)}** of study planned.\n"
+                "Pick when you want your first Pomodoro block to begin—I'll split long tasks into Pomodoros "
+                "with short breaks, long breaks, and meals automatically:"
+            ),
+            colour=discord.Colour.blurple(),
+        )
+        view = ChooseStartTimeView(
+            self.bot,
+            self.guild_id,
+            self.user_id,
+            fresh_plan,
+            prefs,
+            gs["timezone"],
+            self.day_offset,
+            mode="generate",
+        )
+        await interaction.response.edit_message(embed=embed, view=view)
 
     @discord.ui.select(placeholder="Manage a task (Mark Done / Start / Review / Defer / Delete)...", row=1)
     async def task_select(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
@@ -850,36 +1196,32 @@ class PlannerView(discord.ui.View):
             await _sync_plan_schedule_to_db(self.bot, self.guild_id, self.user_id, self.plan, fresh_tasks, prefs)
         await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
 
-    @discord.ui.button(label="🔄 Rebalance Now", style=discord.ButtonStyle.secondary, row=4)
-    async def rebalance_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    @discord.ui.button(label="⏰ Start / Rebalance", style=discord.ButtonStyle.secondary, row=4)
+    async def start_time_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         gs = await self.bot.db.get_guild_settings(self.guild_id)
         prefs = await self.bot.db.get_user_prefs(self.user_id)
-        now_hhmm = _default_start_hhmm(
-            gs["timezone"], int(gs["day_reset_hour"]), self.day_offset, prefs.get("wake_time", "06:00")
+        fresh_plan = await self.bot.db.get_daily_plan(self.guild_id, self.user_id, self.plan["plan_date"]) or self.plan
+        cur_12h = format_hhmm_12h(fresh_plan["start_time"])
+        embed = discord.Embed(
+            title="⏰ Change Start Time / Rebalance Now",
+            description=(
+                f"**Current Planned Start:** `{cur_12h}`\n\n"
+                "Choose a quick option below (like **⚡ Now** to rebalance your timetable from this minute) "
+                "or tap **⌨️ Pick Custom Time...** to enter any clock time (e.g. `2:00 PM`, `6:30 AM`)."
+            ),
+            colour=discord.Colour.blurple(),
         )
-        tasks = await self.bot.db.get_plan_tasks(int(self.plan["id"]))
-        await _sync_plan_schedule_to_db(
-            self.bot, self.guild_id, self.user_id, self.plan, tasks, prefs, start_hhmm=now_hhmm
+        view = ChooseStartTimeView(
+            self.bot,
+            self.guild_id,
+            self.user_id,
+            fresh_plan,
+            prefs,
+            gs["timezone"],
+            self.day_offset,
+            mode="set",
         )
-        await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
-
-    @discord.ui.button(label="⏰ Start Time", style=discord.ButtonStyle.secondary, row=4)
-    async def start_time_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        from ui.modals import StartTimeModal
-
-        async def _after(sub_inter: discord.Interaction, hhmm: str) -> None:
-            fresh_plan = await self.bot.db.get_daily_plan(self.guild_id, self.user_id, self.plan["plan_date"])
-            if fresh_plan and fresh_plan["is_generated"]:
-                tasks = await self.bot.db.get_plan_tasks(int(fresh_plan["id"]))
-                prefs = await self.bot.db.get_user_prefs(self.user_id)
-                await _sync_plan_schedule_to_db(
-                    self.bot, self.guild_id, self.user_id, fresh_plan, tasks, prefs, start_hhmm=hhmm
-                )
-            await open_planner_for_user(self.bot, sub_inter, day_offset=self.day_offset, edit_existing=True)
-
-        await interaction.response.send_modal(
-            StartTimeModal(self.bot, self.guild_id, self.plan["plan_date"], _after)
-        )
+        await interaction.response.edit_message(embed=embed, view=view)
 
     @discord.ui.button(label="⚙️ Routine", style=discord.ButtonStyle.secondary, row=4)
     async def routine_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -898,6 +1240,27 @@ class PlannerView(discord.ui.View):
             self.bot, interaction.guild, interaction.user, interaction.user
         )
         view = ProfileReportView(self.bot, interaction.guild, interaction.user, interaction.user)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+    @discord.ui.button(label="🗑️ Reset / Clear", style=discord.ButtonStyle.danger, row=4)
+    async def reset_plan_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        tasks = await self.bot.db.get_plan_tasks(int(self.plan["id"]))
+        fresh_plan = await self.bot.db.get_daily_plan(self.guild_id, self.user_id, self.plan["plan_date"]) or self.plan
+        done_cnt = sum(1 for t in tasks if t["status"] == "done")
+        day_label = "Today" if self.day_offset == 0 else "Tomorrow"
+        embed = discord.Embed(
+            title=f"⚠️ WARNING: Reset or Clear {day_label}'s Schedule?",
+            description=(
+                f"**Careful!** Choose what you want to do with your **{day_label} ({fresh_plan['plan_date']})** plan:\n\n"
+                f"• **🔄 Reset to Draft (Safer):** Keeps all **{len(tasks)}** task(s), reopens any completed/deferred tasks "
+                f"back to pending, and unlocks your timetable so you can change Start Time or edit tasks.\n"
+                f"• **🗑️ YES, DELETE ALL & CLEAR:** **Permanently deletes ALL {len(tasks)} task(s)** "
+                f"(including {done_cnt} completed) and wipes this entire schedule clean. *(Cannot be undone!)*\n\n"
+                "*Your logged VC study hours on `/leaderboard` and MCQ history on `/profile` are safe and will NOT be deleted.*"
+            ),
+            colour=discord.Colour.brand_red(),
+        )
+        view = ConfirmResetPlanView(self.bot, self.guild_id, self.user_id, fresh_plan, tasks, self.day_offset)
         await interaction.response.edit_message(embed=embed, view=view)
 
     @discord.ui.button(label="📆 Plan Tomorrow", style=discord.ButtonStyle.secondary, row=4)

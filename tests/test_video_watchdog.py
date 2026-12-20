@@ -149,3 +149,69 @@ async def test_video_watchdog_disconnects_after_grace(monkeypatch, tmp_path: Pat
         assert ch.sent_messages[0].embeds[-1].title == "📹 Disconnected (Camera Off)"
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_video_watchdog_flicker_does_not_reset_and_periodic_sweep_catches_cam_off(monkeypatch, tmp_path: Path):
+    db = Database(tmp_path / "video_sweep.db")
+    await db.connect()
+    try:
+        guild = FakeGuild(1)
+        ch = make_fake_vc(555, guild, name="Strict Cam Hall")
+        m1 = FakeMember(101, guild, self_video=False)
+        m2 = FakeMember(102, guild, self_video=True)
+        guild._members[101] = m1
+        guild._members[102] = m2
+
+        await db.create_room(channel_id=555, guild_id=1, room_name="Strict Cam Hall", require_video=True)
+        bot = SimpleNamespace(get_channel=lambda cid: ch if cid == 555 else None)
+        # verify_on_secs=0.15s requires camera to stay ON continuously to cancel the warning
+        wd = VideoWatchdog(bot, db, initial_wait_secs=0, verify_on_secs=0.15)  # type: ignore[arg-type]
+
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(secs):
+            if secs >= 1:
+                await real_sleep(0.08)
+            else:
+                await real_sleep(secs)
+
+        monkeypatch.setattr("services.video_watchdog.asyncio.sleep", fast_sleep)
+
+        # 1) m1 joins with cam OFF -> warning starts immediately
+        m1.voice = SimpleNamespace(channel=ch, self_video=False)
+        m2.voice = SimpleNamespace(channel=ch, self_video=True)
+        ch.members = [m1, m2]
+        await wd.handle_voice_update(m1, SimpleNamespace(channel=None, self_video=False), m1.voice)  # type: ignore[arg-type]
+        await real_sleep(0.02)
+        assert (1, 101) in wd._tasks
+        first_task = wd._tasks[(1, 101)]
+
+        # m1 flickers camera ON for only 0.03s then OFF -> warning is NOT cleared & grace timer NOT reset!
+        m1.voice = SimpleNamespace(channel=ch, self_video=True)
+        await wd.handle_voice_update(
+            m1,
+            SimpleNamespace(channel=ch, self_video=False),  # type: ignore[arg-type]
+            SimpleNamespace(channel=ch, self_video=True),   # type: ignore[arg-type]
+        )
+        await real_sleep(0.03)
+        m1.voice = SimpleNamespace(channel=ch, self_video=False)
+        await wd.handle_voice_update(
+            m1,
+            SimpleNamespace(channel=ch, self_video=True),   # type: ignore[arg-type]
+            SimpleNamespace(channel=ch, self_video=False),  # type: ignore[arg-type]
+        )
+        assert wd._tasks.get((1, 101)) is first_task
+        await real_sleep(0.10)
+        assert len(m1.moved_to) == 1
+
+        # 2) Simulate m2 turning cam OFF later with NO voice_state_update event (dropped packet / sneaky toggle)
+        ch.members = [m2]
+        m2.voice = SimpleNamespace(channel=ch, self_video=False)
+        await wd.sweep_enforced_rooms()
+        await real_sleep(0.12)
+        # Periodic sweep catches m2, warns them, and disconnects them after grace!
+        assert len(m2.moved_to) == 1
+        assert m2.moved_to[0][0] is None
+    finally:
+        await db.close()

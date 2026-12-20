@@ -13,7 +13,18 @@ from ui.checkin_view import (
     build_start_late_view,
     build_task_late_view,
 )
-from ui.planner_view import PlannerView, RoutineOptionsView, build_planner_embed
+from ui.planner_view import (
+    ChooseStartTimeView,
+    ConfirmCompleteTaskView,
+    ConfirmResetPlanView,
+    PlannerView,
+    PostCustomCompleteView,
+    PostQBankCompleteView,
+    PostVideoCompleteView,
+    RoutineOptionsView,
+    TaskActionView,
+    build_planner_embed,
+)
 from ui.setup_view import (
     CamRoomConfigView,
     EditPublicRoomView,
@@ -110,3 +121,31 @@ async def test_bot_wiring_commands_and_views(tmp_path: Path):
         assert embed.fields
         assert all(len(f.value or "") <= 1024 for f in embed.fields)
         assert "Pomo" in (embed.description or "") and "[Pomo 1/" in "\n".join(f.value or "" for f in embed.fields)
+
+        # Verify confirmation, undo, start-time picker, and clear/reset views stay within row bounds
+        updated_tasks = await bot.db.get_plan_tasks(int(plan["id"]))
+        for v in (
+            ConfirmCompleteTaskView(bot, 1, 99, updated_tasks[0], 0),
+            PostVideoCompleteView(bot, 1, 99, updated_tasks[0], 0),
+            PostQBankCompleteView(bot, 1, 99, updated_tasks[1], 0),
+            PostCustomCompleteView(bot, 1, 99, updated_tasks[0], 0),
+            ChooseStartTimeView(bot, 1, 99, plan, prefs, "Asia/Kolkata", 0, mode="generate"),
+            ChooseStartTimeView(bot, 1, 99, plan, prefs, "Asia/Kolkata", 1, mode="set"),
+            ConfirmResetPlanView(bot, 1, 99, plan, updated_tasks, 0),
+        ):
+            assert all(0 <= (item.row or 0) <= 4 for item in v.children)
+
+        done_task = await bot.db.update_plan_task(int(updated_tasks[0]["id"]), status="done")
+        assert done_task is not None
+        reopen_view = TaskActionView(bot, 1, 99, done_task, 0)
+        assert reopen_view._is_reopen is True
+        assert "Undo" in (reopen_view.mark_done.label or "")
+
+        await bot.db.reset_plan_tasks_to_draft(int(plan["id"]))
+        draft_plan = await bot.db.get_daily_plan(1, 99, "2026-12-20")
+        assert draft_plan is not None and draft_plan["is_generated"] == 0
+        draft_tasks = await bot.db.get_plan_tasks(int(plan["id"]))
+        assert len(draft_tasks) == 2 and all(t["status"] == "pending" for t in draft_tasks)
+
+        await bot.db.clear_plan_tasks(int(plan["id"]))
+        assert await bot.db.get_plan_tasks(int(plan["id"])) == []

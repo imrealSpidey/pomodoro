@@ -20,9 +20,11 @@ class PomodoroCog(commands.Cog):
 
     async def cog_load(self) -> None:
         self.jtc_sweeper_loop.start()
+        self.video_watchdog_loop.start()
 
     async def cog_unload(self) -> None:
         self.jtc_sweeper_loop.cancel()
+        self.video_watchdog_loop.cancel()
 
     @tasks.loop(minutes=1)
     async def jtc_sweeper_loop(self) -> None:
@@ -33,6 +35,17 @@ class PomodoroCog(commands.Cog):
 
     @jtc_sweeper_loop.before_loop
     async def _before_jtc_sweep(self) -> None:
+        await self.bot.wait_until_ready()
+
+    @tasks.loop(seconds=20)
+    async def video_watchdog_loop(self) -> None:
+        try:
+            await self.bot.video_watchdog.sweep_enforced_rooms()
+        except Exception:
+            logger.exception("Error in video_watchdog_loop")
+
+    @video_watchdog_loop.before_loop
+    async def _before_video_watchdog_sweep(self) -> None:
         await self.bot.wait_until_ready()
 
     @commands.Cog.listener()
