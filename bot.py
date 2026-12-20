@@ -28,8 +28,10 @@ from ui.setup_view import HubButton
 from ui.timer_view import (
     PersonalButton,
     PomoButton,
+    build_free_summary_view,
     build_individual_roster_view,
     build_join_prompt_view,
+    build_personal_clock_view,
     build_phase_alert_view,
     build_timer_view,
 )
@@ -72,6 +74,8 @@ class StudyBot(commands.Bot):
         self.personal.roster_view_factory = build_individual_roster_view
         self.personal.join_prompt_view_factory = build_join_prompt_view
         self.personal.phase_alert_view_factory = build_phase_alert_view
+        self.personal.personal_clock_view_factory = build_personal_clock_view
+        self.personal.free_summary_view_factory = build_free_summary_view
         self.checkin.checkin_view_factory = build_checkin_greeting_view
         self.checkin.night_nudge_view_factory = build_night_nudge_view
         self.checkin.start_late_view_factory = build_start_late_view

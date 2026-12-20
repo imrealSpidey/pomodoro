@@ -373,6 +373,16 @@ class TaskLateButton(
                 late_reminder_sent=0,
             )
             await interaction.response.send_message("➕ Added 30 minutes to that task block.", ephemeral=True)
+        elif self.action == "allot":
+            from ui.planner_view import open_allocate_free_time_view
+            await open_allocate_free_time_view(
+                bot,
+                interaction,
+                interaction.guild.id,
+                caller.id,
+                preselect_task_id=self.task_id if self.task_id > 0 else None,
+                return_to_planner=True,
+            )
         elif self.action == "rebal":
             from ui.planner_view import _default_start_hhmm, _sync_plan_schedule_to_db, open_planner_for_user
             gs = await bot.db.get_guild_settings(interaction.guild.id)
@@ -414,7 +424,9 @@ def build_start_late_view(user_id: int, study_date: str) -> discord.ui.View:
 
 def build_task_late_view(user_id: int, task_id: int) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
-    view.add_item(TaskLateButton("done", user_id, task_id, label="✅ Mark Done", style=discord.ButtonStyle.success, row=0))
-    view.add_item(TaskLateButton("add30", user_id, task_id, label="➕ Add 30m", style=discord.ButtonStyle.primary, row=0))
-    view.add_item(TaskLateButton("rebal", user_id, task_id, label="🔄 Rebalance Day", style=discord.ButtonStyle.secondary, row=0))
+    if task_id > 0:
+        view.add_item(TaskLateButton("done", user_id, task_id, label="✅ Mark Done", style=discord.ButtonStyle.success, row=0))
+        view.add_item(TaskLateButton("add30", user_id, task_id, label="➕ Add 30m", style=discord.ButtonStyle.primary, row=0))
+    view.add_item(TaskLateButton("allot", user_id, max(0, task_id), label="♻️ Allot Free Time", style=discord.ButtonStyle.primary, row=0))
+    view.add_item(TaskLateButton("rebal", user_id, max(0, task_id), label="🔄 Rebalance Day", style=discord.ButtonStyle.secondary, row=0))
     return view

@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS daily_checkins (
     checked_in_at TEXT NOT NULL,
     planned_start_at TEXT,
     start_reminder_sent INTEGER NOT NULL DEFAULT 0,
+    free_nudge_at TEXT,
     message_id INTEGER,
     PRIMARY KEY (guild_id, user_id, study_date)
 );
@@ -126,7 +127,9 @@ CREATE TABLE IF NOT EXISTS study_logs (
     duration_secs INTEGER NOT NULL,
     focus_secs INTEGER NOT NULL,
     break_secs INTEGER NOT NULL,
-    subject_tag TEXT
+    subject_tag TEXT,
+    linked_task_id INTEGER,
+    allocated_focus_secs INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_study_logs_guild_date ON study_logs (guild_id, study_date, user_id);
 CREATE INDEX IF NOT EXISTS idx_study_logs_user ON study_logs (guild_id, user_id, study_date);

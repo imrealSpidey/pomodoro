@@ -293,6 +293,7 @@ class StudyTracker:
             tz_name=tz_name,
             reset_hour=reset_hour,
         )
+        linked_tid = int(session["linked_task_id"]) if session.get("linked_task_id") else None
         for sdate, s_utc, e_utc, wall, s_focus, s_break in slices:
             if s_focus <= 0 and s_break <= 0:
                 continue
@@ -307,6 +308,8 @@ class StudyTracker:
                 focus_secs=s_focus,
                 break_secs=s_break,
                 subject_tag=session.get("subject_tag"),
+                linked_task_id=linked_tid,
+                allocated_focus_secs=s_focus if linked_tid is not None else 0,
             )
 
     async def reconcile_on_startup(self, live_members_by_channel: dict[int, list[tuple[int, int]]]) -> None:
@@ -372,24 +375,115 @@ class StudyTracker:
             session = await self.db.get_active_session(guild_id, user_id)
             if session is not None:
                 stage = await self._get_live_stage_for_session(session)
-                old_task_id = session.get("linked_task_id")
-                focus_secs, break_secs = await self._flush_session_delta_unlocked(session, stage, now)
-                # If switching from Free Study (unlinked) to a To-Do task mid-block, optionally credit accrued focus
-                if credit_existing_focus and old_task_id is None and linked_task_id is not None and focus_secs > 0:
-                    await self.db.increment_task_focus_secs(int(linked_task_id), focus_secs)
-                await self.db.update_active_session(
-                    guild_id,
-                    user_id,
-                    subject_tag=clean,
-                    linked_task_id=linked_task_id,
-                    last_checkpoint_at=now.isoformat(),
-                    last_stage_state=stage,
-                    focus_secs=focus_secs,
-                    break_secs=break_secs,
-                )
+                old_task_id = int(session["linked_task_id"]) if session.get("linked_task_id") else None
+                new_task_id = int(linked_task_id) if linked_task_id is not None else None
+                if old_task_id is None and new_task_id is not None and credit_existing_focus:
+                    focus_secs, break_secs = await self._flush_session_delta_unlocked(session, stage, now)
+                    if focus_secs > 0:
+                        await self.db.increment_task_focus_secs(new_task_id, focus_secs)
+                    await self.db.update_active_session(
+                        guild_id,
+                        user_id,
+                        subject_tag=clean,
+                        linked_task_id=new_task_id,
+                        last_checkpoint_at=now.isoformat(),
+                        last_stage_state=stage,
+                        focus_secs=focus_secs,
+                        break_secs=break_secs,
+                    )
+                elif old_task_id != new_task_id:
+                    # Flush & close previous segment cleanly so task/unlinked logs never bleed together
+                    cid = int(session["channel_id"])
+                    await self._close_session_row(session, now)
+                    await self.db.upsert_active_session(
+                        guild_id=guild_id,
+                        user_id=user_id,
+                        channel_id=cid,
+                        started_at=now.isoformat(),
+                        last_checkpoint_at=now.isoformat(),
+                        last_stage_state=stage,
+                        focus_secs=0,
+                        break_secs=0,
+                        subject_tag=clean,
+                        linked_task_id=new_task_id,
+                    )
+                else:
+                    focus_secs, break_secs = await self._flush_session_delta_unlocked(session, stage, now)
+                    await self.db.update_active_session(
+                        guild_id,
+                        user_id,
+                        subject_tag=clean,
+                        linked_task_id=new_task_id,
+                        last_checkpoint_at=now.isoformat(),
+                        last_stage_state=stage,
+                        focus_secs=focus_secs,
+                        break_secs=break_secs,
+                    )
         pt = await self.db.get_personal_timer(guild_id, user_id)
         if pt is not None:
             await self.db.update_personal_timer(guild_id, user_id, linked_task_id=linked_task_id)
+
+    async def get_unallocated_focus_secs_with_live(
+        self,
+        guild_id: int,
+        user_id: int,
+        study_date: str | None = None,
+        at_utc: datetime | None = None,
+    ) -> int:
+        now = at_utc or utc_now()
+        if study_date is None:
+            gs = await self.db.get_guild_settings(guild_id)
+            study_date = get_study_date_str(now, tz_name=gs["timezone"], reset_hour=int(gs["day_reset_hour"]))
+        saved_free = await self.db.get_unallocated_focus_secs(guild_id, user_id, study_date)
+        live = await self.get_live_session_info(guild_id, user_id, at_utc=now)
+        live_free = 0
+        if live and live.get("linked_task_id") is None and int(live.get("focus_secs", 0)) > 0:
+            live_free = int(live["focus_secs"])
+        return saved_free + live_free
+
+    async def flush_and_allocate_free_study(
+        self,
+        guild_id: int,
+        user_id: int,
+        task_id: int,
+        max_secs: int | None = None,
+        study_date: str | None = None,
+        at_utc: datetime | None = None,
+    ) -> int:
+        """Flush any live unlinked Free Study into study_logs and allocate free seconds to task_id."""
+        now = at_utc or utc_now()
+        if study_date is None:
+            gs = await self.db.get_guild_settings(guild_id)
+            study_date = get_study_date_str(now, tz_name=gs["timezone"], reset_hour=int(gs["day_reset_hour"]))
+
+        async with self._lock:
+            session = await self.db.get_active_session(guild_id, user_id)
+            if session is not None and session.get("linked_task_id") is None:
+                stage = await self._get_live_stage_for_session(session)
+                cid = int(session["channel_id"])
+                subj = session.get("subject_tag")
+                await self._close_session_row(session, now)
+                await self.db.upsert_active_session(
+                    guild_id=guild_id,
+                    user_id=user_id,
+                    channel_id=cid,
+                    started_at=now.isoformat(),
+                    last_checkpoint_at=now.isoformat(),
+                    last_stage_state=stage,
+                    focus_secs=0,
+                    break_secs=0,
+                    subject_tag=subj,
+                    linked_task_id=None,
+                )
+
+        allocated = await self.db.allocate_free_study_to_task(
+            guild_id, user_id, study_date, int(task_id), max_secs=max_secs
+        )
+        if allocated > 0:
+            task = await self.db.get_plan_task(int(task_id))
+            if task and task["status"] == "pending":
+                await self.db.update_plan_task(int(task_id), status="in_progress")
+        return allocated
 
     async def get_live_focus_by_user(self, guild_id: int, at_utc: datetime | None = None) -> dict[int, int]:
         """Return currently accruing (unflushed) focus seconds per user in the guild."""

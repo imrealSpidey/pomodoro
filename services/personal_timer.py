@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -8,6 +9,7 @@ from typing import Any, Callable
 import discord
 
 from db.database import Database, get_study_date_str, parse_iso_utc, utc_now
+from services.card_renderer import render_timer_card
 from services.duration_parser import format_minutes, format_seconds
 from services.scheduler import task_remaining_mins
 from services.study_tracker import StudyTracker
@@ -15,6 +17,7 @@ from services.study_tracker import StudyTracker
 logger = logging.getLogger(__name__)
 
 ROSTER_MIN_INTERVAL_SECS = 4
+PERSONAL_CARD_TICK_SECS = 20
 
 
 class PersonalTimerEngine:
@@ -33,6 +36,10 @@ class PersonalTimerEngine:
         self.auto_start_delay_secs = auto_start_delay_secs
 
         self.roster_view_factory: Callable[[dict[str, Any]], discord.ui.View] | None = None
+        self.personal_clock_view_factory: Callable[
+            [int, int, dict[str, Any], dict[str, Any] | None], discord.ui.View
+        ] | None = None
+        self.free_summary_view_factory: Callable[[int, int, int], discord.ui.View] | None = None
         self.join_prompt_view_factory: Callable[
             [int, int, list[dict[str, Any]], int], discord.ui.View
         ] | None = None
@@ -77,6 +84,10 @@ class PersonalTimerEngine:
         if guild_id is not None:
             guild = self.bot.get_guild(guild_id)
             if guild is not None:
+                ch_g = guild.get_channel(channel_id)
+                if isinstance(ch_g, discord.VoiceChannel):
+                    self._channel_cache[channel_id] = ch_g
+                    return ch_g
                 try:
                     fetched = await guild.fetch_channel(channel_id)
                     if isinstance(fetched, discord.VoiceChannel):
@@ -86,29 +97,77 @@ class PersonalTimerEngine:
                     pass
         return None
 
+    async def _resolve_message_channel(
+        self,
+        channel_id: int,
+        guild_id: int | None = None,
+    ) -> discord.abc.Messageable | None:
+        ch = self.bot.get_channel(channel_id)
+        if ch is not None:
+            return ch  # type: ignore[return-value]
+        cached = self._channel_cache.get(channel_id)
+        if cached is not None:
+            return cached
+        if guild_id is not None:
+            guild = self.bot.get_guild(guild_id)
+            if guild is not None:
+                ch_g = guild.get_channel(channel_id)
+                if ch_g is not None:
+                    return ch_g  # type: ignore[return-value]
+                try:
+                    return await guild.fetch_channel(channel_id)  # type: ignore[return-value]
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    pass
+        return None
+
+    def _is_user_in_vc(self, channel: discord.VoiceChannel, user_id: int) -> bool:
+        """Reliable VC membership check even when privileged Guild Members intent is disabled."""
+        if any(m.id == user_id for m in channel.members):
+            return True
+        vs_map = getattr(channel, "voice_states", None)
+        if isinstance(vs_map, dict) and user_id in vs_map:
+            return True
+        m = channel.guild.get_member(user_id)
+        return bool(m and m.voice and m.voice.channel and m.voice.channel.id == channel.id)
+
+    async def _resolve_member(
+        self,
+        guild_id: int,
+        user_id: int,
+        channel: discord.VoiceChannel | None = None,
+    ) -> discord.Member | None:
+        if channel is not None:
+            for m in channel.members:
+                if m.id == user_id:
+                    return m
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            return None
+        m = guild.get_member(user_id)
+        if m is not None:
+            return m
+        try:
+            return await guild.fetch_member(user_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+
     async def _resolve_notification_target(self, room: dict[str, Any]) -> discord.abc.Messageable | None:
         guild_id = int(room["guild_id"])
         notif_id = room.get("notification_channel_id")
         if notif_id:
-            ch = self.bot.get_channel(int(notif_id))
+            ch = await self._resolve_message_channel(int(notif_id), guild_id=guild_id)
             if ch is not None:
-                return ch  # type: ignore[return-value]
-            guild = self.bot.get_guild(guild_id)
-            if guild is not None:
-                try:
-                    return await guild.fetch_channel(int(notif_id))  # type: ignore[return-value]
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    pass
+                return ch
         return await self._resolve_voice_channel(int(room["channel_id"]), guild_id=guild_id)
 
     def _cancel_stage_task(self, guild_id: int, user_id: int) -> None:
         t = self._stage_tasks.pop((guild_id, user_id), None)
-        if t is not None and not t.done():
+        if t is not None and not t.done() and t is not asyncio.current_task():
             t.cancel()
 
     def _cancel_auto_start_task(self, guild_id: int, user_id: int) -> None:
         t = self._auto_start_tasks.pop((guild_id, user_id), None)
-        if t is not None and not t.done():
+        if t is not None and not t.done() and t is not asyncio.current_task():
             t.cancel()
 
     async def get_pending_todo_tasks(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
@@ -191,9 +250,14 @@ class PersonalTimerEngine:
             cycle_count=0,
         )
 
+        # Save display_name cleanly for card rendering even if gateway cache expires
+        if prefs.get("display_name") != member.display_name:
+            await self.db.update_user_prefs(user_id, display_name=member.display_name)
+
         # Post To-Do task prompt cleanly in the notification target
         room = await self.db.get_room(channel_id)
         pending_tasks = await self.get_pending_todo_tasks(guild_id, user_id)
+        auto_at = utc_now() + timedelta(seconds=self.auto_start_delay_secs)
         if room is not None and self.join_prompt_view_factory is not None:
             target = await self._resolve_notification_target(room)
             if target is not None:
@@ -206,15 +270,15 @@ class PersonalTimerEngine:
                         lines.append(f"• **{t['title']}** — `{rem_str} left`{prog}")
                     desc = (
                         f"Welcome to **{channel.name}**, {member.mention}!\n"
-                        f"Which task from Today's To-Do are you working on? I'll run your **{focus_m}/{short_m}m** "
-                        f"personal Pomodoro and deduct your focus time automatically:\n\n"
+                        f"Pick which task from Today's To-Do you're working on—I'll run your **{focus_m}/{short_m}m** "
+                        f"personal Pomodoro clock and deduct your focus time automatically:\n\n"
                         + "\n".join(lines)
-                        + "\n\n*Tap one below (or Free Study starts automatically in 20s so your hours still count).*"
+                        + f"\n\n*Tap one below — or **General Study** starts automatically <t:{int(auto_at.timestamp())}:R>.*"
                     )
                 else:
                     desc = (
                         f"Welcome to **{channel.name}**, {member.mention}!\n"
-                        f"Your personal **{focus_m}/{short_m}m** Pomodoro will auto-start in 20s.\n"
+                        f"Your personal **{focus_m}/{short_m}m** Pomodoro clock starts automatically <t:{int(auto_at.timestamp())}:R>.\n"
                         f"Want to track a To-Do plan for today? Tap **🗓️ Open My /plan** anytime!"
                     )
 
@@ -249,8 +313,7 @@ class PersonalTimerEngine:
                 ch = await self._resolve_voice_channel(channel_id, guild_id=guild_id)
                 if not isinstance(ch, discord.VoiceChannel):
                     return
-                member = ch.guild.get_member(user_id)
-                if member is None or not member.voice or member.voice.channel is None or member.voice.channel.id != channel_id:
+                if not self._is_user_in_vc(ch, user_id):
                     return
                 pt = await self.db.get_personal_timer(guild_id, user_id)
                 if pt is None or pt["state"] != "idle":
@@ -272,21 +335,193 @@ class PersonalTimerEngine:
         self._cancel_auto_start_task(guild_id, user_id)
         pt = await self.db.get_personal_timer(guild_id, user_id)
         if pt is not None:
-            await self._try_delete_prompt(pt)
+            await self._finalize_left_clock_card(guild_id, user_id, pt)
             await self.db.delete_personal_timer(guild_id, user_id)
         await self.refresh_room_roster(channel_id, repost=False)
 
-    async def _try_delete_prompt(self, pt: dict[str, Any]) -> None:
+    async def _finalize_left_clock_card(self, guild_id: int, user_id: int, pt: dict[str, Any]) -> None:
         msg_id = pt.get("prompt_msg_id")
         ch_id = pt.get("prompt_channel_id")
         if not msg_id or not ch_id:
             return
-        ch = self.bot.get_channel(int(ch_id))
+        ch = await self._resolve_message_channel(int(ch_id), guild_id=guild_id)
         if ch is None:
             return
         try:
             msg = await ch.fetch_message(int(msg_id))  # type: ignore[attr-defined]
+        except Exception:
+            return
+
+        prefs = await self.db.get_user_prefs(user_id)
+        name = prefs.get("display_name") or f"<@{user_id}>"
+        free_secs = await self.tracker.get_unallocated_focus_secs_with_live(guild_id, user_id)
+        pending = await self.get_pending_todo_tasks(guild_id, user_id)
+
+        if free_secs >= 300 and pending and self.free_summary_view_factory is not None:
+            free_m = free_secs // 60
+            embed = discord.Embed(
+                title=f"👋 Session Saved — {name}",
+                description=(
+                    f"Great work! You have **`{format_minutes(free_m)}` of General / Free Study** today "
+                    f"that isn't assigned to your To-Do list yet.\n"
+                    f"Want to allocate those **{format_minutes(free_m)}** to one of your pending tasks?"
+                ),
+                colour=discord.Colour.gold(),
+            )
+            view = self.free_summary_view_factory(guild_id, user_id, int(pt["channel_id"]))
+            try:
+                await msg.edit(content=f"<@{user_id}>", embed=embed, attachments=[], view=view)
+                return
+            except Exception:
+                pass
+
+        try:
             await msg.delete()
+        except Exception:
+            pass
+
+    async def build_personal_clock_payload(
+        self,
+        guild_id: int,
+        user_id: int,
+        pt: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if pt is None:
+            pt = await self.db.get_personal_timer(guild_id, user_id)
+        if pt is None:
+            return None
+
+        cid = int(pt["channel_id"])
+        room = await self.db.get_room(cid)
+        ch = await self._resolve_voice_channel(cid, guild_id=guild_id)
+        member = await self._resolve_member(guild_id, user_id, channel=ch)
+        prefs = await self.db.get_user_prefs(user_id)
+        display_name = (member.display_name if member else None) or prefs.get("display_name") or f"Student {user_id}"
+
+        now = utc_now()
+        state = str(pt["state"])
+        pattern = f"{pt['focus_mins']}/{pt['break_mins']}"
+        task_id = int(pt["linked_task_id"]) if pt.get("linked_task_id") else None
+        task = await self.db.get_plan_task(task_id) if task_id else None
+
+        ends_at = parse_iso_utc(pt.get("stage_ends_at")) or now
+        if state == "focus":
+            started_at = parse_iso_utc(pt.get("stage_started_at"))
+            if started_at and ends_at > started_at:
+                total_stage_secs = max(60, int((ends_at - started_at).total_seconds()))
+            else:
+                total_stage_secs = int(pt["focus_mins"]) * 60
+            remaining_secs = max(0, int((ends_at - now).total_seconds()))
+            colour = discord.Colour.from_rgb(239, 83, 80)
+            title = f"🔴 FOCUS — {display_name} ({pattern})"
+            desc = f"Stay locked in! **Break starts <t:{int(ends_at.timestamp())}:R>** (at <t:{int(ends_at.timestamp())}:t>)."
+        elif state == "break":
+            started_at = parse_iso_utc(pt.get("stage_started_at"))
+            if started_at and ends_at > started_at:
+                total_stage_secs = max(60, int((ends_at - started_at).total_seconds()))
+            else:
+                total_stage_secs = int(pt["break_mins"]) * 60
+            remaining_secs = max(0, int((ends_at - now).total_seconds()))
+            colour = discord.Colour.from_rgb(76, 175, 128)
+            title = f"🟢 BREAK — {display_name} ({pattern})"
+            desc = f"Rest your eyes! **Next Focus starts <t:{int(ends_at.timestamp())}:R>** (at <t:{int(ends_at.timestamp())}:t>)."
+        elif state == "paused":
+            from_state = str(pt.get("paused_from_state") or "focus")
+            total_stage_secs = int(pt["focus_mins"] if from_state == "focus" else pt["break_mins"]) * 60
+            remaining_secs = int(pt.get("paused_remaining_secs") or total_stage_secs)
+            colour = discord.Colour.orange()
+            title = f"⏸️ PAUSED — {display_name} ({pattern})"
+            desc = f"Your personal timer is paused with **{format_seconds(remaining_secs)}** left."
+        else:
+            total_stage_secs = int(pt["focus_mins"]) * 60
+            remaining_secs = total_stage_secs
+            colour = discord.Colour.blurple()
+            title = f"📚 READY — {display_name} ({pattern})"
+            desc = "Tap **▶ Start** or link a To-Do task below to start your personal Pomodoro."
+
+        info = await self.tracker.get_live_session_info(guild_id, user_id, at_utc=now)
+        sess_focus = int(info["focus_secs"]) if info else 0
+        if task is not None:
+            logged_mins = int(task.get("logged_focus_secs", 0)) // 60
+            rem_m = task_remaining_mins(task)
+            task_line = (
+                f"\n📌 **Linked Task:** {task['title']} (`{format_minutes(logged_mins)} done` • **`{format_minutes(rem_m)} left`**)"
+            )
+            card_subj = f"{task['title'][:22]} ({format_minutes(rem_m)} left)"
+        else:
+            subj_label = (info.get("subject_tag") if info else None) or "General Study"
+            task_line = f"\n🎯 **Mode:** {subj_label} *(Free Study — use `📌 Link` or `♻️ Allot` anytime)*"
+            card_subj = subj_label[:24]
+
+        free_secs = await self.tracker.get_unallocated_focus_secs_with_live(guild_id, user_id)
+        free_line = (
+            f"\n♻️ **Unallocated Free Study Today:** `{format_minutes(free_secs // 60)}`"
+            if free_secs >= 60 and task is None
+            else ""
+        )
+
+        room_lbl = room["room_name"] if room else "Study Hall"
+        embed = discord.Embed(
+            title=title,
+            description=f"{desc}{task_line}{free_line}\n⏱️ **Session Focused:** `{format_seconds(sess_focus)}`  •  **Cycle:** `#{int(pt['cycle_count']) + (1 if state == 'focus' else 0)}`",
+            colour=colour,
+        )
+        embed.set_footer(text=f"{room_lbl} • Clock card refreshes live every ~{PERSONAL_CARD_TICK_SECS}s • Buttons below control only your timer")
+
+        file_obj: discord.File | None = None
+        try:
+            png_bytes = await render_timer_card(
+                room_name=f"{display_name}'s Clock",
+                state=state,
+                paused_from_state=pt.get("paused_from_state"),
+                pattern_str=pattern,
+                remaining_secs=remaining_secs,
+                total_stage_secs=total_stage_secs,
+                cycle_count=int(pt["cycle_count"]),
+                participants=[{"name": display_name, "subject": card_subj, "focus_secs": sess_focus}],
+            )
+            img_name = f"pclock_{user_id}_{int(now.timestamp())}.png"
+            file_obj = discord.File(io.BytesIO(png_bytes), filename=img_name)
+            embed.set_image(url=f"attachment://{img_name}")
+        except Exception:
+            logger.debug("Personal clock image render failed for user %s", user_id, exc_info=True)
+
+        view = (
+            self.personal_clock_view_factory(guild_id, user_id, pt, task)
+            if self.personal_clock_view_factory
+            else None
+        )
+        return {"embed": embed, "file": file_obj, "view": view}
+
+    async def refresh_personal_clock(
+        self,
+        guild_id: int,
+        user_id: int,
+        pt: dict[str, Any] | None = None,
+    ) -> None:
+        if pt is None:
+            pt = await self.db.get_personal_timer(guild_id, user_id)
+        if pt is None:
+            return
+        msg_id = pt.get("prompt_msg_id")
+        ch_id = pt.get("prompt_channel_id")
+        if not msg_id or not ch_id:
+            return
+        ch = await self._resolve_message_channel(int(ch_id), guild_id=guild_id)
+        if ch is None:
+            return
+        payload = await self.build_personal_clock_payload(guild_id, user_id, pt=pt)
+        if payload is None:
+            return
+        try:
+            msg = await ch.fetch_message(int(msg_id))  # type: ignore[attr-defined]
+            attachments = [payload["file"]] if payload["file"] else []
+            await msg.edit(
+                content=f"<@{user_id}>",
+                embed=payload["embed"],
+                attachments=attachments,
+                view=payload["view"],
+            )
         except Exception:
             pass
 
@@ -296,24 +531,7 @@ class PersonalTimerEngine:
         task: dict[str, Any] | None,
         ends_at: datetime,
     ) -> None:
-        msg_id = pt.get("prompt_msg_id")
-        ch_id = pt.get("prompt_channel_id")
-        if not msg_id or not ch_id:
-            return
-        ch = self.bot.get_channel(int(ch_id))
-        if ch is None:
-            return
-        label = f"**{task['title']}**" if task else "**Free Study**"
-        embed = discord.Embed(
-            title="🔴 Personal Timer Started",
-            description=f"Studying {label} (`{pt['focus_mins']}/{pt['break_mins']}m`) — break <t:{int(ends_at.timestamp())}:R>.",
-            colour=discord.Colour.from_rgb(239, 83, 80),
-        )
-        try:
-            msg = await ch.fetch_message(int(msg_id))  # type: ignore[attr-defined]
-            await msg.edit(content=None, embed=embed, view=None)
-        except Exception:
-            pass
+        await self.refresh_personal_clock(int(pt["guild_id"]), int(pt["user_id"]), pt=pt)
 
     async def start_user_focus(
         self,
@@ -370,7 +588,7 @@ class PersonalTimerEngine:
                 linked_task_id=int(task["id"]) if task else None,
             )
             assert updated is not None
-            self._schedule_user_stage_wait(guild_id, user_id, ends_at)
+            self._schedule_user_stage_wait(guild_id, user_id, int(updated["channel_id"]), ends_at)
 
         if edit_prompt:
             await self._update_prompt_started(updated, task, ends_at)
@@ -397,6 +615,7 @@ class PersonalTimerEngine:
                 stage_ends_at=None,
             )
         if updated:
+            await self.refresh_personal_clock(guild_id, user_id, pt=updated)
             await self.refresh_room_roster(int(updated["channel_id"]), repost=False)
         return True
 
@@ -420,7 +639,8 @@ class PersonalTimerEngine:
                 stage_ends_at=ends_at.isoformat(),
             )
             assert updated is not None
-            self._schedule_user_stage_wait(guild_id, user_id, ends_at)
+            self._schedule_user_stage_wait(guild_id, user_id, int(updated["channel_id"]), ends_at)
+        await self.refresh_personal_clock(guild_id, user_id, pt=updated)
         await self.refresh_room_roster(int(updated["channel_id"]), repost=False)
         return True
 
@@ -445,6 +665,7 @@ class PersonalTimerEngine:
                 cycle_count=0,
             )
         if updated:
+            await self.refresh_personal_clock(guild_id, user_id, pt=updated)
             await self.refresh_room_roster(int(updated["channel_id"]), repost=False)
 
     async def update_user_preset(
@@ -473,7 +694,7 @@ class PersonalTimerEngine:
     async def skip_user_stage(self, guild_id: int, user_id: int) -> None:
         await self._advance_user_stage(guild_id, user_id, force=True)
 
-    def _schedule_user_stage_wait(self, guild_id: int, user_id: int, ends_at: datetime) -> None:
+    def _schedule_user_stage_wait(self, guild_id: int, user_id: int, channel_id: int, ends_at: datetime) -> None:
         key = (guild_id, user_id)
         self._cancel_stage_task(guild_id, user_id)
 
@@ -484,10 +705,21 @@ class PersonalTimerEngine:
                     if remaining <= 0:
                         await self._advance_user_stage(guild_id, user_id)
                         return
-                    await asyncio.sleep(remaining)
-                    if (ends_at - utc_now()).total_seconds() <= 0.5:
+                    pts_in_ch = await self.db.get_channel_personal_timers(channel_id)
+                    active_cnt = max(1, sum(1 for r in pts_in_ch if r["state"] in ("focus", "break")))
+                    tick_secs = max(PERSONAL_CARD_TICK_SECS, active_cnt * 12)
+                    step = min(remaining, float(tick_secs))
+                    await asyncio.sleep(step)
+                    rem_after = (ends_at - utc_now()).total_seconds()
+                    if rem_after <= 0.5:
                         await self._advance_user_stage(guild_id, user_id)
                         return
+                    pt = await self.db.get_personal_timer(guild_id, user_id)
+                    if pt is None or pt["state"] not in ("focus", "break"):
+                        return
+                    ch = await self._resolve_voice_channel(channel_id, guild_id=guild_id)
+                    if isinstance(ch, discord.VoiceChannel) and self._is_user_in_vc(ch, user_id):
+                        await self.refresh_personal_clock(guild_id, user_id, pt=pt)
             except asyncio.CancelledError:
                 return
             except Exception:
@@ -503,8 +735,7 @@ class PersonalTimerEngine:
             cid = int(pt["channel_id"])
             ch = await self._resolve_voice_channel(cid, guild_id=guild_id)
             if not force and isinstance(ch, discord.VoiceChannel):
-                member = ch.guild.get_member(user_id)
-                if member is None or not member.voice or member.voice.channel is None or member.voice.channel.id != cid:
+                if not self._is_user_in_vc(ch, user_id):
                     await self.db.delete_personal_timer(guild_id, user_id)
                     return
 
@@ -546,8 +777,9 @@ class PersonalTimerEngine:
                 cycle_count=cycle_count,
             )
             assert updated is not None
-            self._schedule_user_stage_wait(guild_id, user_id, ends_at)
+            self._schedule_user_stage_wait(guild_id, user_id, cid, ends_at)
 
+        await self.refresh_personal_clock(guild_id, user_id, pt=updated)
         await self._send_phase_alert(guild_id, user_id, updated, prev_state, is_long_break, ends_at, task)
         await self.refresh_room_roster(cid, repost=False)
 
@@ -566,18 +798,18 @@ class PersonalTimerEngine:
         if mode == "silent":
             return
 
-        guild = self.bot.get_guild(guild_id)
-        member = guild.get_member(user_id) if guild else None
-        if member is None:
-            return
+        ch = await self._resolve_voice_channel(int(pt["channel_id"]), guild_id=guild_id)
+        member = await self._resolve_member(guild_id, user_id, channel=ch)
+        display_name = (member.display_name if member else None) or prefs.get("display_name") or f"<@{user_id}>"
+        mention = member.mention if member else f"<@{user_id}>"
 
         state = str(pt["state"])
         if state == "break":
-            title = f"🟢 {'Long ' if is_long_break else ''}Break Started — {member.display_name}"
+            title = f"🟢 {'Long ' if is_long_break else ''}Break Started — {display_name}"
             desc = f"Great Focus block! Rest until <t:{int(ends_at.timestamp())}:t> (<t:{int(ends_at.timestamp())}:R>)."
             colour = discord.Colour.from_rgb(76, 175, 128)
         else:
-            title = f"🔴 Break Complete — Focus Time, {member.display_name}!"
+            title = f"🔴 Break Complete — Focus Time, {display_name}!"
             desc = f"New Focus block active until <t:{int(ends_at.timestamp())}:t> (<t:{int(ends_at.timestamp())}:R>)."
             colour = discord.Colour.from_rgb(239, 83, 80)
 
@@ -595,6 +827,14 @@ class PersonalTimerEngine:
                     f"\n\n📌 **{task['title']}:** `{format_minutes(logged_m)} done` • "
                     f"**`{format_minutes(rem_m)} left`**"
                 )
+        elif task is None and prev_state == "focus":
+            free_secs = await self.tracker.get_unallocated_focus_secs_with_live(guild_id, user_id)
+            pending = await self.get_pending_todo_tasks(guild_id, user_id)
+            if free_secs >= 60 and pending:
+                desc += (
+                    f"\n\n💡 You have **`{format_minutes(free_secs // 60)}` of General / Free Study** today!\n"
+                    f"Tap **♻️ Allot Free Time** or **📌 Switch Task** below to count it toward your To-Do list."
+                )
 
         embed = discord.Embed(title=title, description=desc, colour=colour)
         view = (
@@ -604,7 +844,7 @@ class PersonalTimerEngine:
         )
 
         dm_ok = False
-        if mode in ("dm_and_chat", "dm"):
+        if member is not None and mode in ("dm_and_chat", "dm"):
             try:
                 await member.send(embed=embed, view=view)
                 dm_ok = True
@@ -617,7 +857,7 @@ class PersonalTimerEngine:
                 target = await self._resolve_notification_target(room)
                 if target is not None:
                     try:
-                        await target.send(content=member.mention, embed=embed, view=view)
+                        await target.send(content=mention, embed=embed, view=view)
                     except (discord.Forbidden, discord.HTTPException):
                         pass
 
@@ -630,14 +870,11 @@ class PersonalTimerEngine:
             cid = int(pt["channel_id"])
             room = await self.db.get_room(cid)
             ch = await self._resolve_voice_channel(cid, guild_id=gid)
-            member = ch.guild.get_member(uid) if isinstance(ch, discord.VoiceChannel) else None
             if (
                 room is None
                 or room.get("timer_mode", "individual") != "individual"
-                or member is None
-                or not member.voice
-                or member.voice.channel is None
-                or member.voice.channel.id != cid
+                or not isinstance(ch, discord.VoiceChannel)
+                or not self._is_user_in_vc(ch, uid)
             ):
                 await self.db.delete_personal_timer(gid, uid)
                 continue
@@ -647,26 +884,31 @@ class PersonalTimerEngine:
                 if ends_at is None or ends_at <= now:
                     await self._advance_user_stage(gid, uid, force=True)
                 else:
-                    self._schedule_user_stage_wait(gid, uid, ends_at)
+                    self._schedule_user_stage_wait(gid, uid, cid, ends_at)
+            elif pt["state"] == "idle":
+                self._schedule_auto_free_start(gid, uid, cid)
 
         # Also start personal timers for any humans already sitting in individual rooms cleanly
         for room in await self.db.get_all_rooms():
             if room.get("timer_mode", "individual") != "individual":
                 continue
             cid = int(room["channel_id"])
-            ch = await self._resolve_voice_channel(cid, guild_id=int(room["guild_id"]))
+            gid = int(room["guild_id"])
+            ch = await self._resolve_voice_channel(cid, guild_id=gid)
             if not isinstance(ch, discord.VoiceChannel):
                 continue
-            for m in ch.members:
-                if m.bot:
-                    continue
-                if await self.db.get_personal_timer(int(room["guild_id"]), m.id) is None:
-                    prefs = await self.db.get_user_prefs(m.id)
+            member_ids = {m.id for m in ch.members if not m.bot}
+            vs_map = getattr(ch, "voice_states", None)
+            if isinstance(vs_map, dict):
+                member_ids.update(int(uid) for uid in vs_map.keys())
+            for uid in member_ids:
+                if await self.db.get_personal_timer(gid, uid) is None:
+                    prefs = await self.db.get_user_prefs(uid)
                     now_s = utc_now()
                     f_m = int(prefs.get("pomo_focus_mins", 50))
                     await self.db.upsert_personal_timer(
-                        guild_id=int(room["guild_id"]),
-                        user_id=m.id,
+                        guild_id=gid,
+                        user_id=uid,
                         channel_id=cid,
                         state="focus",
                         focus_mins=f_m,
@@ -676,32 +918,50 @@ class PersonalTimerEngine:
                         stage_started_at=now_s.isoformat(),
                         stage_ends_at=(now_s + timedelta(minutes=f_m)).isoformat(),
                     )
-                    self._schedule_user_stage_wait(int(room["guild_id"]), m.id, now_s + timedelta(minutes=f_m))
+                    self._schedule_user_stage_wait(gid, uid, cid, now_s + timedelta(minutes=f_m))
             await self.refresh_room_roster(cid, repost=False)
 
     async def build_roster_payload(self, room: dict[str, Any]) -> dict[str, Any]:
         cid = int(room["channel_id"])
         guild_id = int(room["guild_id"])
         ch = await self._resolve_voice_channel(cid, guild_id=guild_id)
-        humans = [m for m in ch.members if not m.bot] if isinstance(ch, discord.VoiceChannel) else []
-        now = utc_now()
-        pt_map = {int(r["user_id"]): r for r in await self.db.get_channel_personal_timers(cid)}
+        pt_rows = await self.db.get_channel_personal_timers(cid)
+        pt_map = {int(r["user_id"]): r for r in pt_rows}
 
+        user_ids: list[int] = []
+        seen_uids: set[int] = set()
+        if isinstance(ch, discord.VoiceChannel):
+            for m in ch.members:
+                if not m.bot and m.id not in seen_uids:
+                    seen_uids.add(m.id)
+                    user_ids.append(m.id)
+            vs_map = getattr(ch, "voice_states", None)
+            if isinstance(vs_map, dict):
+                for uid in vs_map:
+                    if uid not in seen_uids:
+                        seen_uids.add(uid)
+                        user_ids.append(uid)
+        for uid in pt_map:
+            if uid not in seen_uids:
+                seen_uids.add(uid)
+                user_ids.append(uid)
+
+        now = utc_now()
         cam_line = "\n📹 **Camera-Only Room:** Keep your camera enabled while studying." if room.get("require_video") else ""
         embed = discord.Embed(
             title=f"📚 {room['room_name']} — Individual Study Hall",
             description=(
-                "Everyone runs their **own Pomodoro & To-Do timer** here—join anytime without landing in someone else's break!\n"
+                "Everyone gets their **own live Pomodoro Clock card & To-Do timer** here—join anytime without landing in someone else's break!\n"
                 "All buttons below control **your personal timer** only."
                 + cam_line
             ),
-            colour=discord.Colour.teal() if humans else discord.Colour.blurple(),
+            colour=discord.Colour.teal() if user_ids else discord.Colour.blurple(),
         )
 
         lines: list[str] = []
-        for m in humans:
-            pt = pt_map.get(m.id)
-            info = await self.tracker.get_live_session_info(guild_id, m.id, at_utc=now)
+        for uid in user_ids:
+            pt = pt_map.get(uid)
+            info = await self.tracker.get_live_session_info(guild_id, uid, at_utc=now)
             state = str(pt["state"]) if pt else (info["stage"] if info else "idle")
             badge = {"focus": "🔴", "break": "🟢", "paused": "⏸️"}.get(state, "⬜")
 
@@ -709,8 +969,6 @@ class PersonalTimerEngine:
             if pt and pt.get("linked_task_id"):
                 t = await self.db.get_plan_task(int(pt["linked_task_id"]))
                 if t:
-                    live_extra = info["focus_secs"] if (info and state == "focus") else 0
-                    # Display task name & remaining minutes safely
                     logged_total_secs = int(t.get("logged_focus_secs", 0))
                     rem_m = max(0, int(t["total_mins"]) - (logged_total_secs // 60))
                     task_part = f" • **{t['title'][:32]}** (`{format_minutes(rem_m)} left`)"
@@ -723,12 +981,12 @@ class PersonalTimerEngine:
             elif state == "paused" and pt:
                 timer_txt = f"Paused (`{format_seconds(int(pt.get('paused_remaining_secs') or 0))}`)"
             else:
-                timer_txt = "Picking To-Do / Ready"
+                timer_txt = "Picking To-Do / Auto-Starting"
 
             cycles = int(pt.get("cycle_count", 0)) if pt else 0
             f_secs = info["focus_secs"] if info else 0
             f_str = format_seconds(f_secs) if f_secs > 0 else "just joined"
-            lines.append(f"{badge} {m.mention}{task_part} — {timer_txt} *(Pomo {cycles + 1 if state == 'focus' else cycles} • {f_str})*")
+            lines.append(f"{badge} <@{uid}>{task_part} — {timer_txt} *(Pomo {cycles + 1 if state == 'focus' else cycles} • {f_str})*")
 
         if lines:
             embed.add_field(

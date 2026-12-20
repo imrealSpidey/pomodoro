@@ -175,6 +175,17 @@ class PomodoroCog(commands.Cog):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         if room.get("timer_mode", "individual") == "individual":
+            pt = await self.bot.db.get_personal_timer(interaction.guild.id, interaction.user.id)
+            if pt is not None and int(pt["channel_id"]) == int(room["channel_id"]):
+                p_payload = await self.bot.personal.build_personal_clock_payload(
+                    interaction.guild.id, interaction.user.id, pt=pt
+                )
+                if p_payload is not None:
+                    kwargs_p: dict = {"embed": p_payload["embed"], "view": p_payload["view"], "ephemeral": True}
+                    if p_payload.get("file") is not None:
+                        kwargs_p["file"] = p_payload["file"]
+                    await interaction.followup.send(**kwargs_p)
+                    return
             payload = await self.bot.personal.build_roster_payload(room)
             await interaction.followup.send(embed=payload["embed"], view=payload["view"], ephemeral=True)
         else:
@@ -194,15 +205,29 @@ class PomodoroCog(commands.Cog):
     ) -> None:
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
             return
-        await self.bot.tracker.set_subject(interaction.guild.id, interaction.user.id, topic)
+        await self.bot.tracker.set_subject(
+            interaction.guild.id,
+            interaction.user.id,
+            topic,
+            linked_task_id=None,
+            credit_existing_focus=True,
+        )
         if interaction.user.voice and interaction.user.voice.channel:
             room = await self.bot.db.get_room(interaction.user.voice.channel.id)
             if room is not None:
+                if room.get("timer_mode", "individual") == "individual":
+                    await self.bot.db.update_personal_timer(
+                        interaction.guild.id, interaction.user.id, linked_task_id=None
+                    )
                 await self.bot.engine.refresh_status_message(
                     interaction.user.voice.channel.id,
                     repost=False,
                     ping_members=False,
                 )
+                if room.get("timer_mode", "individual") == "individual":
+                    await self.bot.personal.refresh_personal_clock(
+                        interaction.guild.id, interaction.user.id
+                    )
         msg = f"📚 Study subject set to **{topic}**." if topic else "🧹 Study subject cleared."
         await interaction.response.send_message(msg, ephemeral=True)
 

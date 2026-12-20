@@ -150,6 +150,25 @@ class CheckInService:
 
         return True
 
+    async def _resolve_mention(self, guild: discord.Guild, user_id: int) -> str | None:
+        m = guild.get_member(user_id)
+        if m is None:
+            try:
+                m = await guild.fetch_member(user_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                m = None
+        if m is not None:
+            return None if m.bot else m.mention
+        return f"<@{user_id}>"
+
+    async def _get_free_study_secs(self, guild_id: int, user_id: int, study_date: str, now: datetime) -> int:
+        tracker = getattr(self.bot, "tracker", None)
+        if tracker is not None:
+            return await tracker.get_unallocated_focus_secs_with_live(
+                guild_id, user_id, study_date=study_date, at_utc=now
+            )
+        return await self.db.get_unallocated_focus_secs(guild_id, user_id, study_date)
+
     async def run_late_reminder_tick(self) -> None:
         """Check for students running late for their planned start time or scheduled task blocks."""
         now = utc_now()
@@ -193,8 +212,8 @@ class CheckInService:
                 if any(t["status"] in ("in_progress", "done") for t in tasks):
                     continue
 
-                member = guild.get_member(uid)
-                if member is None or member.bot:
+                mention = await self._resolve_mention(guild, uid)
+                if mention is None:
                     continue
 
                 planned_dt = parse_iso_utc(row.get("planned_start_at"))
@@ -205,18 +224,18 @@ class CheckInService:
                 embed = discord.Embed(
                     title="⏰ Gentle Start-Time Nudge",
                     description=(
-                        f"Hey {member.mention}, you planned to start studying around {planned_str}.{first_line}\n"
+                        f"Hey {mention}, you planned to start studying around {planned_str}.{first_line}\n"
                         f"Hop into a study VC when ready, or push your start time back!"
                     ),
                     colour=discord.Colour.orange(),
                 )
                 view = self.start_late_view_factory(uid, study_date) if self.start_late_view_factory else None
                 try:
-                    await channel.send(content=member.mention, embed=embed, view=view)
+                    await channel.send(content=mention, embed=embed, view=view)
                 except (discord.Forbidden, discord.HTTPException):
                     pass
 
-            # 2) Mid-day scheduled task lag check (only when student is NOT actively in a study VC)
+            # 2) Mid-day scheduled task lag check (checks even if studying unlinked Free Study in VC!)
             tz = ZoneInfo(tz_name)
             now_local = now.astimezone(tz)
             now_local_mins = now_local.hour * 60 + now_local.minute
@@ -238,24 +257,35 @@ class CheckInService:
                 if now_local_mins < end_mins + LATE_GRACE_MINS:
                     continue
 
+                active = await self.db.get_active_session(guild_id, uid)
+                if active is not None and active.get("linked_task_id") and int(active["linked_task_id"]) == int(task["id"]):
+                    # Student is actively working on this exact task right now — don't nag them
+                    continue
+
                 await self.db.update_plan_task(int(task["id"]), late_reminder_sent=1)
                 prefs = await self.db.get_user_prefs(uid)
                 if not prefs.get("late_reminders_enabled", 1):
                     continue
-                if await self.db.get_active_session(guild_id, uid) is not None:
+
+                mention = await self._resolve_mention(guild, uid)
+                if mention is None:
                     continue
 
-                member = guild.get_member(uid)
-                if member is None or member.bot:
-                    continue
+                free_secs = await self._get_free_study_secs(guild_id, uid, study_date, now)
+                free_note = ""
+                if free_secs >= 300:
+                    free_note = (
+                        f"\n♻️ You also have **`{free_secs // 60}m` of unallocated Free Study** today — "
+                        f"did you study this during Free Study?"
+                    )
 
                 notified_users.add(uid)
                 embed = discord.Embed(
                     title="📋 To-Do Check-In",
                     description=(
-                        f"Hey {member.mention}, your scheduled block **{task['title']}** "
-                        f"(ended around **{format_hhmm_12h(sched_end)}**) is still unmarked.\n"
-                        f"Did you finish it, or want to rebalance your remaining day?"
+                        f"Hey {mention}, your scheduled block **{task['title']}** "
+                        f"(ended around **{format_hhmm_12h(sched_end)}**) is still unmarked.{free_note}\n"
+                        f"Did you finish it, want to allot Free Study time, or rebalance your remaining day?"
                     ),
                     colour=discord.Colour.blurple(),
                 )
@@ -265,6 +295,62 @@ class CheckInService:
                     else None
                 )
                 try:
-                    await channel.send(content=member.mention, embed=embed, view=view)
+                    await channel.send(content=mention, embed=embed, view=view)
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+
+            # 3) Proactive nudge when student has >= 25m unallocated Free Study and pending To-Do tasks
+            plan_rows = await self.db.fetchall(
+                """
+                SELECT dp.user_id, dp.id AS plan_id
+                FROM daily_plans dp
+                WHERE dp.guild_id = ? AND dp.plan_date = ?
+                  AND EXISTS (
+                      SELECT 1 FROM plan_tasks pt
+                      WHERE pt.plan_id = dp.id AND pt.status IN ('pending', 'in_progress')
+                  )
+                """,
+                (guild_id, study_date),
+            )
+            for pr in plan_rows:
+                uid = int(pr["user_id"])
+                if uid in notified_users:
+                    continue
+                free_secs = await self._get_free_study_secs(guild_id, uid, study_date, now)
+                if free_secs < 1500:  # >= 25 minutes unallocated Free Study
+                    continue
+                prefs = await self.db.get_user_prefs(uid)
+                if not prefs.get("late_reminders_enabled", 1):
+                    continue
+                checkin = await self.db.get_checkin(guild_id, uid, study_date)
+                if checkin and checkin.get("free_nudge_at"):
+                    last_fn = parse_iso_utc(checkin["free_nudge_at"])
+                    if last_fn and (now - last_fn).total_seconds() < 90 * 60:
+                        continue
+                mention = await self._resolve_mention(guild, uid)
+                if mention is None:
+                    continue
+
+                await self.db.try_create_checkin(guild_id, uid, study_date)
+                await self.db.update_checkin(guild_id, uid, study_date, free_nudge_at=now.isoformat())
+                tasks_list = await self.db.get_plan_tasks(int(pr["plan_id"]))
+                pending = [t for t in tasks_list if t["status"] in ("pending", "in_progress")]
+                if not pending:
+                    continue
+                top_names = ", ".join(f"**{t['title']}**" for t in pending[:2])
+                embed = discord.Embed(
+                    title="♻️ Unallocated Free Study Time Check",
+                    description=(
+                        f"Hey {mention}! You've logged **`{free_secs // 60}m` of General / Free Study** today "
+                        f"that isn't tied to a To-Do item yet.\n\n"
+                        f"Pending on today's agenda: {top_names}\n"
+                        f"Want to count those **{free_secs // 60}m** toward one of your tasks or mark one complete?"
+                    ),
+                    colour=discord.Colour.gold(),
+                )
+                first_tid = int(pending[0]["id"])
+                view = self.task_late_view_factory(uid, first_tid) if self.task_late_view_factory else None
+                try:
+                    await channel.send(content=mention, embed=embed, view=view)
                 except (discord.Forbidden, discord.HTTPException):
                     pass

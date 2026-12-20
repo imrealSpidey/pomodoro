@@ -75,7 +75,10 @@ async def test_bot_wiring_commands_and_views(tmp_path: Path):
         assert len(build_checkin_greeting_view(99, "2026-12-20").children) == 4
         assert len(build_night_nudge_view(99, "2026-12-20").children) == 3
         assert len(build_start_late_view(99, "2026-12-20").children) == 3
-        assert len(build_task_late_view(99, 1).children) == 3
+        assert len(build_task_late_view(99, 1).children) == 4
+        assert len(build_task_late_view(99, 0).children) == 2
+        assert bot.personal.personal_clock_view_factory is not None
+        assert bot.personal.free_summary_view_factory is not None
         assert len(build_pinned_hub_view().children) == 4
 
         gs = await bot.db.get_guild_settings(1)

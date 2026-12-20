@@ -92,6 +92,9 @@ class Database:
             ("user_preferences", "phase_alert_mode", "TEXT NOT NULL DEFAULT 'dm_and_chat'"),
             ("daily_plans", "meals_json", "TEXT"),
             ("plan_tasks", "logged_focus_secs", "INTEGER NOT NULL DEFAULT 0"),
+            ("daily_checkins", "free_nudge_at", "TEXT"),
+            ("study_logs", "linked_task_id", "INTEGER"),
+            ("study_logs", "allocated_focus_secs", "INTEGER NOT NULL DEFAULT 0"),
         ]
         migrated_timer_mode = False
         for table, column, col_def in migrations:
@@ -437,13 +440,16 @@ class Database:
         focus_secs: int,
         break_secs: int,
         subject_tag: str | None = None,
+        linked_task_id: int | None = None,
+        allocated_focus_secs: int = 0,
     ) -> int:
         return await self.execute(
             """
             INSERT INTO study_logs (
                 guild_id, user_id, channel_id, study_date, started_at,
-                ended_at, duration_secs, focus_secs, break_secs, subject_tag
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ended_at, duration_secs, focus_secs, break_secs, subject_tag,
+                linked_task_id, allocated_focus_secs
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 guild_id,
@@ -456,8 +462,79 @@ class Database:
                 focus_secs,
                 break_secs,
                 subject_tag,
+                linked_task_id,
+                allocated_focus_secs,
             ),
         )
+
+    async def get_unallocated_focus_secs(self, guild_id: int, user_id: int, study_date: str) -> int:
+        row = await self.fetchone(
+            """
+            SELECT COALESCE(SUM(MAX(0, focus_secs - COALESCE(allocated_focus_secs, 0))), 0) AS free_secs
+            FROM study_logs
+            WHERE guild_id = ? AND user_id = ? AND study_date = ?
+              AND linked_task_id IS NULL
+              AND focus_secs > COALESCE(allocated_focus_secs, 0)
+            """,
+            (guild_id, user_id, study_date),
+        )
+        return int((row or {}).get("free_secs", 0))
+
+    async def allocate_free_study_to_task(
+        self,
+        guild_id: int,
+        user_id: int,
+        study_date: str,
+        task_id: int,
+        max_secs: int | None = None,
+    ) -> int:
+        """Atomically allocate unallocated Free Study logs from study_date onto a To-Do task."""
+        conn = self._require_conn()
+        async with self._write_lock:
+            async with conn.execute("SELECT id, title, subject FROM plan_tasks WHERE id = ?", (int(task_id),)) as cur:
+                t_row = await cur.fetchone()
+            if t_row is None:
+                return 0
+            task_subj = str((t_row["subject"] or t_row["title"] or "Study"))[:40]
+
+            async with conn.execute(
+                """
+                SELECT id, focus_secs, COALESCE(allocated_focus_secs, 0) AS alloc, subject_tag
+                FROM study_logs
+                WHERE guild_id = ? AND user_id = ? AND study_date = ?
+                  AND linked_task_id IS NULL
+                  AND focus_secs > COALESCE(allocated_focus_secs, 0)
+                ORDER BY id ASC
+                """,
+                (guild_id, user_id, study_date),
+            ) as cur:
+                logs = await cur.fetchall()
+
+            rem_budget = max_secs if max_secs is not None else 10**9
+            total_taken = 0
+            for log in logs:
+                if rem_budget <= 0:
+                    break
+                avail = int(log["focus_secs"]) - int(log["alloc"])
+                if avail <= 0:
+                    continue
+                take = min(avail, rem_budget)
+                new_alloc = int(log["alloc"]) + take
+                new_subj = log["subject_tag"] or (task_subj if take >= avail // 2 else None)
+                await conn.execute(
+                    "UPDATE study_logs SET allocated_focus_secs = ?, subject_tag = ? WHERE id = ?",
+                    (new_alloc, new_subj, int(log["id"])),
+                )
+                total_taken += take
+                rem_budget -= take
+
+            if total_taken > 0:
+                await conn.execute(
+                    "UPDATE plan_tasks SET logged_focus_secs = COALESCE(logged_focus_secs, 0) + ? WHERE id = ?",
+                    (total_taken, int(task_id)),
+                )
+            await conn.commit()
+            return total_taken
 
     async def get_user_focus_totals(
         self,

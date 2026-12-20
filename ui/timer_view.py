@@ -118,8 +118,21 @@ class SubjectQuickView(discord.ui.View):
 
     @discord.ui.button(label="🧹 Clear Subject", style=discord.ButtonStyle.secondary, row=1)
     async def clear_subj(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self.bot.tracker.set_subject(self.guild_id, interaction.user.id, None)
-        await self.bot.engine.refresh_status_message(self.channel_id, repost=False, ping_members=False)
+        room = await self.bot.db.get_room(self.channel_id)
+        if room and room.get("timer_mode", "individual") == "individual":
+            await self.bot.tracker.set_subject(
+                self.guild_id,
+                interaction.user.id,
+                None,
+                linked_task_id=None,
+                credit_existing_focus=True,
+            )
+            await self.bot.db.update_personal_timer(self.guild_id, interaction.user.id, linked_task_id=None)
+            await self.bot.personal.refresh_room_roster(self.channel_id, repost=False)
+            await self.bot.personal.refresh_personal_clock(self.guild_id, interaction.user.id)
+        else:
+            await self.bot.tracker.set_subject(self.guild_id, interaction.user.id, None)
+            await self.bot.engine.refresh_status_message(self.channel_id, repost=False, ping_members=False)
         await interaction.response.edit_message(content="🧹 Study subject cleared.", view=None)
 
 
@@ -484,9 +497,30 @@ class PersonalButton(
             return
 
         guild = interaction.guild or bot.get_guild(guild_id)
-        member = guild.get_member(interaction.user.id) if guild else None
+        member: discord.Member | None = (
+            interaction.user
+            if isinstance(interaction.user, discord.Member)
+            else (guild.get_member(interaction.user.id) if guild else None)
+        )
+        vc = guild.get_channel(self.channel_id) if guild else None
+        in_target_vc = (
+            isinstance(vc, (discord.VoiceChannel, discord.StageChannel))
+            and bot.personal._is_user_in_vc(vc, interaction.user.id)
+        ) or bool(member and member.voice and member.voice.channel and member.voice.channel.id == self.channel_id)
         is_ephemeral_ctx = interaction.guild is not None
         action = self.action
+
+        if action == "allot":
+            from ui.planner_view import open_allocate_free_time_view
+            await open_allocate_free_time_view(
+                bot,
+                interaction,
+                guild_id,
+                interaction.user.id,
+                return_to_planner=False,
+                channel_id=self.channel_id,
+            )
+            return
 
         if action == "alerts":
             prefs = await bot.db.get_user_prefs(interaction.user.id)
@@ -530,7 +564,7 @@ class PersonalButton(
                     ephemeral=is_ephemeral_ctx,
                 )
                 return
-            if member is None or not member.voice or member.voice.channel is None or member.voice.channel.id != self.channel_id:
+            if not in_target_vc:
                 await interaction.response.send_message(
                     f"Join <#{self.channel_id}> in voice chat first so I can track your session!",
                     ephemeral=is_ephemeral_ctx,
@@ -545,7 +579,7 @@ class PersonalButton(
             return
 
         if action == "startfree":
-            if member is None or not member.voice or member.voice.channel is None or member.voice.channel.id != self.channel_id:
+            if not in_target_vc:
                 await interaction.response.send_message(
                     f"Join <#{self.channel_id}> in voice chat first!",
                     ephemeral=is_ephemeral_ctx,
@@ -574,6 +608,7 @@ class PersonalButton(
             await bot.db.update_plan_task(int(task["id"]), status="done", completed_at=utc_now().isoformat())
             await bot.tracker.set_subject(guild_id, interaction.user.id, None, linked_task_id=None)
             await bot.personal.refresh_room_roster(self.channel_id, repost=False)
+            await bot.personal.refresh_personal_clock(guild_id, interaction.user.id)
             if interaction.guild is None:
                 # DM-safe clean confirmation with direct Undo button
                 dm_view = discord.ui.View(timeout=None)
@@ -640,6 +675,7 @@ class PersonalButton(
             updated_t = await bot.db.update_plan_task(int(task["id"]), quick_review_mins=new_rev, total_mins=new_tot)
             rem_m = task_remaining_mins(updated_t or task)
             await bot.personal.refresh_room_roster(self.channel_id, repost=False)
+            await bot.personal.refresh_personal_clock(guild_id, interaction.user.id)
             await interaction.response.send_message(
                 f"➕ Added **15 minutes** to **{task['title']}** (`{format_minutes(rem_m)}` remaining).",
                 ephemeral=is_ephemeral_ctx,
@@ -647,6 +683,13 @@ class PersonalButton(
             return
 
         # Timer-specific personal actions (toggle, skip, reset, preset, task)
+        if self.target_id and self.target_id != interaction.user.id:
+            await interaction.response.send_message(
+                "That clock card belongs to another student! Use your own clock card or the room roster controls.",
+                ephemeral=is_ephemeral_ctx,
+            )
+            return
+
         pt = await bot.db.get_personal_timer(guild_id, interaction.user.id)
         if action == "task":
             pending = await bot.personal.get_pending_todo_tasks(guild_id, interaction.user.id)
@@ -659,10 +702,13 @@ class PersonalButton(
             return
 
         if pt is None:
-            if member and member.voice and member.voice.channel and member.voice.channel.id == self.channel_id:
-                await bot.personal.handle_member_joined(member, member.voice.channel)
-                pt = await bot.db.get_personal_timer(guild_id, interaction.user.id)
-            else:
+            if in_target_vc and isinstance(vc, (discord.VoiceChannel, discord.StageChannel)):
+                vc_chan = vc if isinstance(vc, discord.VoiceChannel) else None
+                resolved_member = member or await bot.personal._resolve_member(guild_id, interaction.user.id, channel=vc_chan)
+                if resolved_member is not None:
+                    await bot.personal.handle_member_joined(resolved_member, vc)  # type: ignore[arg-type]
+                    pt = await bot.db.get_personal_timer(guild_id, interaction.user.id)
+            if pt is None:
                 await interaction.response.send_message(
                     f"Join <#{self.channel_id}> in voice chat to start your personal Pomodoro timer!",
                     ephemeral=is_ephemeral_ctx,
@@ -766,7 +812,59 @@ def build_phase_alert_view(
             view.add_item(
                 PersonalButton("add15", channel_id, int(task["id"]), label="➕ +15m Extra", style=discord.ButtonStyle.primary, row=0)
             )
+    else:
+        view.add_item(
+            PersonalButton("allot", channel_id, 0, label="♻️ Allot Free Time", style=discord.ButtonStyle.primary, row=0)
+        )
     view.add_item(PersonalButton("skip", channel_id, 0, label="⏭ Next Phase", style=discord.ButtonStyle.primary, row=1))
     view.add_item(PersonalButton("toggle", channel_id, 0, label="⏸ Pause / Resume", style=discord.ButtonStyle.secondary, row=1))
     view.add_item(PersonalButton("task", channel_id, 0, label="📌 Switch Task", style=discord.ButtonStyle.secondary, row=1))
+    return view
+
+
+def build_personal_clock_view(
+    guild_id: int,
+    user_id: int,
+    pt: dict[str, Any],
+    task: dict[str, Any] | None,
+) -> discord.ui.View:
+    cid = int(pt["channel_id"])
+    st = str(pt.get("state", "idle"))
+    view = discord.ui.View(timeout=None)
+    # Row 0: Timer lifecycle controls
+    if st == "idle":
+        toggle_lbl, toggle_style = "▶ Start Focus", discord.ButtonStyle.success
+    elif st == "paused":
+        toggle_lbl, toggle_style = "▶ Resume", discord.ButtonStyle.success
+    else:
+        toggle_lbl, toggle_style = "⏸ Pause", discord.ButtonStyle.primary
+    view.add_item(PersonalButton("toggle", cid, user_id, label=toggle_lbl, style=toggle_style, row=0))
+    view.add_item(PersonalButton("skip", cid, user_id, label="⏭ Next Phase", style=discord.ButtonStyle.secondary, row=0))
+    view.add_item(PersonalButton("reset", cid, user_id, label="⏹ Stop", style=discord.ButtonStyle.danger, row=0))
+    view.add_item(PersonalButton("preset", cid, user_id, label="⏱️ My Preset", style=discord.ButtonStyle.secondary, row=0))
+
+    # Row 1: To-Do allocation & notifications (max 5 items)
+    view.add_item(PersonalButton("task", cid, user_id, label="📌 Switch To-Do", style=discord.ButtonStyle.primary, row=1))
+    view.add_item(PersonalButton("allot", cid, 0, label="♻️ Allot Free Time", style=discord.ButtonStyle.secondary, row=1))
+    if task is not None:
+        rem = task_remaining_mins(task)
+        done_style = discord.ButtonStyle.success if rem == 0 else discord.ButtonStyle.secondary
+        view.add_item(PersonalButton("done", cid, int(task["id"]), label="✅ Mark Done", style=done_style, row=1))
+    view.add_item(PersonalButton("alerts", cid, 0, label="🔔 Alerts", style=discord.ButtonStyle.secondary, row=1))
+    view.add_item(PersonalButton("todo", cid, 0, label="🗓️ My /plan", style=discord.ButtonStyle.secondary, row=1))
+    return view
+
+
+def build_free_summary_view(
+    guild_id: int,
+    user_id: int,
+    channel_id: int,
+) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(
+        PersonalButton("allot", channel_id, 0, label="♻️ Allot Free Time to To-Do", style=discord.ButtonStyle.success, row=0)
+    )
+    view.add_item(
+        PersonalButton("todo", channel_id, 0, label="🗓️ Open My /plan", style=discord.ButtonStyle.secondary, row=0)
+    )
     return view

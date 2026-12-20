@@ -603,3 +603,37 @@ class MealEditModal(discord.ui.Modal, title="Customize Meal Time & Duration"):
             return
         await self.on_done(interaction, "scheduled", hhmm, dur)
 
+
+class CustomAllocateMinsModal(discord.ui.Modal, title="Allocate Custom Free Study Minutes"):
+    mins_input = discord.ui.TextInput(
+        label="How many minutes to assign to this task?",
+        placeholder="e.g. 30 or 45",
+        default="30",
+        max_length=4,
+    )
+
+    def __init__(
+        self,
+        max_mins: int,
+        task_title: str,
+        on_done: Callable[[discord.Interaction, int], Awaitable[None]],
+    ):
+        super().__init__(title=f"Allot Free Mins → {task_title[:20]}"[:45])
+        self.max_mins = max(1, int(max_mins))
+        self.on_done = on_done
+        self.mins_input.default = str(self.max_mins)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            mins = int(self.mins_input.value.strip())
+            if not (1 <= mins <= self.max_mins):
+                raise ValueError
+        except ValueError:
+            await _send_modal_error(
+                interaction,
+                f"Please enter a whole number between `1` and `{self.max_mins}` minutes.",
+            )
+            return
+        await self.on_done(interaction, mins)
+
+

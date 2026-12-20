@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 import discord
 
-from db.database import get_study_date, utc_now
+from db.database import get_study_date, get_study_date_str, utc_now
 from services.duration_parser import format_hhmm_12h, format_minutes
 from services.scheduler import (
     MCQ_PACE_CHOICES,
@@ -200,8 +200,17 @@ async def build_planner_embed(
     done_tasks = [t for t in tasks if t["status"] == "done"]
     deferred_tasks = [t for t in tasks if t["status"] == "deferred"]
 
+    free_banner = ""
+    if day_offset == 0:
+        free_secs = await bot.tracker.get_unallocated_focus_secs_with_live(guild_id, user.id, target_date)
+        if free_secs >= 60:
+            free_banner = (
+                f"\n♻️ **Unallocated Free Study Today:** `{format_minutes(free_secs // 60)}` "
+                f"*(Apply it via **⏰ Start / Rebalance** or **Manage a task**!)*"
+            )
+
     summary_line = (
-        f"{header_meta}\n"
+        f"{header_meta}{free_banner}\n"
         f"**Study:** `{format_minutes(sched.total_study_mins)}` ({sched.pomodoro_count} Pomos)  •  "
         f"**Breaks/Meals:** `{format_minutes(sched.total_break_meal_mins)}`  •  "
         f"**Finish:** `{format_offset_mins_12h(sched.projected_end_mins)}`\n\n"
@@ -488,9 +497,24 @@ class ChooseStartTimeView(discord.ui.View):
         custom_btn.callback = self._custom_cb
         self.add_item(custom_btn)
 
+        if self.mode == "set" and self.day_offset == 0:
+            allot_btn = discord.ui.Button(label="♻️ Allot Free Study", style=discord.ButtonStyle.primary, row=1)
+            allot_btn.callback = self._allot_cb
+            self.add_item(allot_btn)
+
         back_btn = discord.ui.Button(label="← Cancel / Back", style=discord.ButtonStyle.secondary, row=1)
         back_btn.callback = self._back_cb
         self.add_item(back_btn)
+
+    async def _allot_cb(self, interaction: discord.Interaction) -> None:
+        await open_allocate_free_time_view(
+            self.bot,
+            interaction,
+            self.guild_id,
+            self.user_id,
+            day_offset=self.day_offset,
+            return_to_planner=True,
+        )
 
     async def _apply_start_hhmm(self, interaction: discord.Interaction, hhmm: str) -> None:
         fresh_plan = await self.bot.db.get_daily_plan(self.guild_id, self.user_id, self.plan["plan_date"])
@@ -768,6 +792,256 @@ class ConfigureMealsView(discord.ui.View):
             await self.bot.db.update_daily_plan(int(self.plan["id"]), meals_json=raw)
 
 
+class AllocateFreeTimeView(discord.ui.View):
+    """Lets a student assign unallocated General/Free Study minutes to any To-Do task."""
+
+    def __init__(
+        self,
+        bot: StudyBot,
+        guild_id: int,
+        user_id: int,
+        study_date: str,
+        free_secs: int,
+        pending_tasks: list[dict[str, Any]],
+        selected_task_id: int | None = None,
+        day_offset: int = 0,
+        return_to_planner: bool = True,
+        channel_id: int | None = None,
+    ):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.study_date = study_date
+        self.free_secs = max(0, int(free_secs))
+        self.pending_tasks = pending_tasks
+        self.day_offset = day_offset
+        self.return_to_planner = return_to_planner
+        self.channel_id = channel_id
+
+        valid_ids = [int(t["id"]) for t in pending_tasks]
+        if selected_task_id in valid_ids:
+            self.selected_task_id: int | None = selected_task_id
+        else:
+            self.selected_task_id = valid_ids[0] if valid_ids else None
+        self._rebuild()
+
+    def _selected_task(self) -> dict[str, Any] | None:
+        if self.selected_task_id is None:
+            return None
+        return next((t for t in self.pending_tasks if int(t["id"]) == self.selected_task_id), None)
+
+    def build_embed(self) -> discord.Embed:
+        free_m = self.free_secs // 60
+        if self.free_secs < 60:
+            return discord.Embed(
+                title="♻️ Allot Free / General Study",
+                description=(
+                    "You have **`0m` of unallocated General Study** left for today.\n"
+                    "*(Any time linked to a task is already deducted automatically!)*"
+                ),
+                colour=discord.Colour.light_grey(),
+            )
+        if not self.pending_tasks:
+            return discord.Embed(
+                title="♻️ Allot Free / General Study",
+                description=(
+                    f"You have **`{format_minutes(free_m)}` of Free Study** today, "
+                    "but no pending tasks in Today's To-Do list yet.\nRun `/plan` to add a task first!"
+                ),
+                colour=discord.Colour.blurple(),
+            )
+
+        sel = self._selected_task()
+        sel_line = ""
+        if sel:
+            rem_m = task_remaining_mins(sel)
+            sel_line = f"\n📌 **Selected Task:** {sel['title']} (`{format_minutes(rem_m)}` left)"
+
+        return discord.Embed(
+            title="♻️ Assign Free Study Hours to Your To-Do List",
+            description=(
+                f"You have **`{format_minutes(free_m)}` (`{free_m}` mins)** of unallocated General Study today.\n"
+                f"Pick a task below and choose how many minutes to credit toward it:{sel_line}\n\n"
+                "*This updates your To-Do progress & Subject breakdown without changing leaderboard totals.*"
+            ),
+            colour=discord.Colour.gold(),
+        )
+
+    def _rebuild(self) -> None:
+        self.clear_items()
+        free_m = self.free_secs // 60
+
+        if self.pending_tasks and free_m >= 1:
+            options = [
+                discord.SelectOption(
+                    label=f"{t['title'][:70]} ({format_minutes(task_remaining_mins(t))} left)",
+                    description=f"Total: {format_minutes(int(t['total_mins']))} • {t['task_type'].upper()}",
+                    value=str(t["id"]),
+                    default=(int(t["id"]) == self.selected_task_id),
+                )
+                for t in self.pending_tasks[:25]
+            ]
+            sel = discord.ui.Select(placeholder="Pick target To-Do task...", options=options, row=0)
+
+            async def _on_task_pick(inter: discord.Interaction) -> None:
+                self.selected_task_id = int(sel.values[0])
+                self._rebuild()
+                await inter.response.edit_message(embed=self.build_embed(), view=self)
+
+            sel.callback = _on_task_pick
+            self.add_item(sel)
+
+            target = self._selected_task()
+            rem_m = task_remaining_mins(target) if target else 0
+
+            all_btn = discord.ui.Button(
+                label=f"✅ Allot All ({format_minutes(free_m)})",
+                style=discord.ButtonStyle.success,
+                row=1,
+            )
+
+            async def _all_cb(inter: discord.Interaction) -> None:
+                await self._do_allocate(inter, max_secs=None)
+
+            all_btn.callback = _all_cb
+            self.add_item(all_btn)
+
+            if 0 < rem_m < free_m:
+                fill_btn = discord.ui.Button(
+                    label=f"🎯 Fill Remainder ({format_minutes(rem_m)})",
+                    style=discord.ButtonStyle.primary,
+                    row=1,
+                )
+
+                async def _fill_cb(inter: discord.Interaction, cap_s: int = rem_m * 60) -> None:
+                    await self._do_allocate(inter, max_secs=cap_s)
+
+                fill_btn.callback = _fill_cb
+                self.add_item(fill_btn)
+
+            custom_btn = discord.ui.Button(label="⌨️ Custom Minutes...", style=discord.ButtonStyle.secondary, row=1)
+
+            async def _custom_cb(inter: discord.Interaction) -> None:
+                t_obj = self._selected_task()
+                if not t_obj:
+                    return
+                from ui.modals import CustomAllocateMinsModal
+
+                async def _after_modal(sub_inter: discord.Interaction, chosen_mins: int) -> None:
+                    await self._do_allocate(sub_inter, max_secs=chosen_mins * 60)
+
+                await inter.response.send_modal(CustomAllocateMinsModal(free_m, t_obj["title"], _after_modal))
+
+            custom_btn.callback = _custom_cb
+            self.add_item(custom_btn)
+
+        if self.return_to_planner:
+            back_btn = discord.ui.Button(label="← Back to My Plan", style=discord.ButtonStyle.secondary, row=1)
+
+            async def _back_cb(inter: discord.Interaction) -> None:
+                await open_planner_for_user(self.bot, inter, day_offset=self.day_offset, edit_existing=True)
+
+            back_btn.callback = _back_cb
+            self.add_item(back_btn)
+
+    async def _do_allocate(self, interaction: discord.Interaction, max_secs: int | None) -> None:
+        if self.selected_task_id is None:
+            return
+        alloc_secs = await self.bot.tracker.flush_and_allocate_free_study(
+            self.guild_id,
+            self.user_id,
+            self.selected_task_id,
+            max_secs=max_secs,
+            study_date=self.study_date,
+        )
+        task = await self.bot.db.get_plan_task(self.selected_task_id)
+        if task:
+            p_row = await self.bot.db.fetchone("SELECT * FROM daily_plans WHERE id = ?", (task["plan_id"],))
+            if p_row and p_row["is_generated"]:
+                all_tasks = await self.bot.db.get_plan_tasks(int(p_row["id"]))
+                prefs = await self.bot.db.get_user_prefs(self.user_id)
+                await _sync_plan_schedule_to_db(self.bot, self.guild_id, self.user_id, p_row, all_tasks, prefs)
+        if self.channel_id is not None:
+            await self.bot.personal.refresh_personal_clock(self.guild_id, self.user_id)
+            await self.bot.personal.refresh_room_roster(self.channel_id, repost=False)
+
+        if self.return_to_planner and task and task_remaining_mins(task) > 0:
+            await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+            return
+
+        alloc_m = alloc_secs // 60
+        rem_m = task_remaining_mins(task) if task else 0
+        title_t = task["title"] if task else "Selected Task"
+        desc = f"Applied **`{format_minutes(alloc_m)}`** of Free Study to **{title_t}**!\n"
+        if task and rem_m == 0:
+            desc += "🎉 **Planned time for this task is now complete!** Mark it done below?"
+        elif task:
+            desc += f"Remaining budget: **`{format_minutes(rem_m)}`**."
+
+        done_v = discord.ui.View(timeout=120)
+        if task and rem_m == 0:
+            mark_btn = discord.ui.Button(label="✅ Mark Task Done", style=discord.ButtonStyle.success, row=0)
+
+            async def _mark_cb(inter: discord.Interaction) -> None:
+                fresh = await self.bot.db.get_plan_task(int(task["id"]))
+                if fresh:
+                    await _complete_task_flow(self.bot, inter, self.guild_id, self.user_id, fresh, self.day_offset)
+
+            mark_btn.callback = _mark_cb
+            done_v.add_item(mark_btn)
+
+        if self.return_to_planner:
+            back_btn = discord.ui.Button(label="← Back to My Plan", style=discord.ButtonStyle.secondary, row=0)
+
+            async def _b_cb(inter: discord.Interaction) -> None:
+                await open_planner_for_user(self.bot, inter, day_offset=self.day_offset, edit_existing=True)
+
+            back_btn.callback = _b_cb
+            done_v.add_item(back_btn)
+
+        await interaction.response.edit_message(
+            embed=discord.Embed(title="✅ Free Study Allocated!", description=desc, colour=discord.Colour.green()),
+            view=done_v if done_v.children else None,
+        )
+
+
+async def open_allocate_free_time_view(
+    bot: StudyBot,
+    interaction: discord.Interaction,
+    guild_id: int,
+    user_id: int,
+    preselect_task_id: int | None = None,
+    day_offset: int = 0,
+    return_to_planner: bool = True,
+    channel_id: int | None = None,
+) -> None:
+    gs = await bot.db.get_guild_settings(guild_id)
+    study_date = get_study_date_str(tz_name=gs["timezone"], reset_hour=int(gs["day_reset_hour"]))
+    free_secs = await bot.tracker.get_unallocated_focus_secs_with_live(guild_id, user_id, study_date)
+    plan = await bot.db.get_daily_plan(guild_id, user_id, study_date)
+    all_tasks = await bot.db.get_plan_tasks(int(plan["id"])) if plan else []
+    pending = [t for t in all_tasks if t["status"] in ("pending", "in_progress")]
+
+    view = AllocateFreeTimeView(
+        bot=bot,
+        guild_id=guild_id,
+        user_id=user_id,
+        study_date=study_date,
+        free_secs=free_secs,
+        pending_tasks=pending,
+        selected_task_id=preselect_task_id,
+        day_offset=day_offset,
+        return_to_planner=return_to_planner,
+        channel_id=channel_id,
+    )
+    use_ephemeral = interaction.guild is not None
+    if interaction.message and interaction.message.flags.ephemeral and return_to_planner:
+        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+    else:
+        await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=use_ephemeral)
+
+
 class ConfirmResetPlanView(discord.ui.View):
     def __init__(
         self,
@@ -943,6 +1217,8 @@ class TaskActionView(discord.ui.View):
             self.defer_tomorrow.disabled = True
         if task["task_type"] != "qbank":
             self.add_review.label = "➕ Add 15m Buffer"
+        if task["status"] not in ("pending", "in_progress") or day_offset != 0:
+            self.apply_free.disabled = True
 
     @discord.ui.button(label="✅ Mark Done", style=discord.ButtonStyle.success, row=0)
     async def mark_done(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -956,6 +1232,18 @@ class TaskActionView(discord.ui.View):
     async def mark_in_progress(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.bot.db.update_plan_task(int(self.task["id"]), status="in_progress", completed_at=None)
         await open_planner_for_user(self.bot, interaction, day_offset=self.day_offset, edit_existing=True)
+
+    @discord.ui.button(label="♻️ Apply Free Study", style=discord.ButtonStyle.primary, row=0)
+    async def apply_free(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await open_allocate_free_time_view(
+            self.bot,
+            interaction,
+            self.guild_id,
+            self.user_id,
+            preselect_task_id=int(self.task["id"]),
+            day_offset=self.day_offset,
+            return_to_planner=True,
+        )
 
     @discord.ui.button(label="➕ Add 15m Doubt Review", style=discord.ButtonStyle.secondary, row=0)
     async def add_review(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
