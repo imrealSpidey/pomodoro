@@ -463,3 +463,81 @@ class DailyGoalModal(discord.ui.Modal, title="Set Daily Focus Goal"):
             return
         await self.bot.db.update_user_prefs(interaction.user.id, daily_goal_mins=int(round(h * 60)))
         await self.on_done(interaction)
+
+
+class PomodoroRoutineModal(discord.ui.Modal, title="Pomodoro & Short/Long Breaks"):
+    focus_mins = discord.ui.TextInput(
+        label="Focus Session Length (minutes)",
+        placeholder="e.g. 50 (common: 25, 45, 50, or 60)",
+        default="50",
+        max_length=3,
+    )
+    short_break_mins = discord.ui.TextInput(
+        label="Short Break After Each Focus (minutes)",
+        placeholder="e.g. 10 (water, stretch, rest eyes)",
+        default="10",
+        max_length=2,
+    )
+    long_break_every = discord.ui.TextInput(
+        label="Long Break After How Many Pomodoros?",
+        placeholder="e.g. 3 (or 0 to turn off long breaks)",
+        default="3",
+        max_length=2,
+    )
+    long_break_mins = discord.ui.TextInput(
+        label="Long Break Duration (minutes)",
+        placeholder="e.g. 30 (proper rest & recharge)",
+        default="30",
+        max_length=3,
+    )
+
+    def __init__(
+        self,
+        bot: StudyBot,
+        on_done: Callable[[discord.Interaction], Awaitable[None]],
+    ):
+        super().__init__()
+        self.bot = bot
+        self.on_done = on_done
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            focus = int(self.focus_mins.value.strip())
+            short_brk = int(self.short_break_mins.value.strip())
+            every_n = int(self.long_break_every.value.strip())
+            long_brk = int(self.long_break_mins.value.strip())
+        except ValueError:
+            await _send_modal_error(
+                interaction,
+                "Please enter whole numbers for all fields (e.g. `50`, `10`, `3`, `30`).",
+            )
+            return
+
+        if not (10 <= focus <= 180):
+            await _send_modal_error(interaction, "Focus session must be `10–180` minutes.")
+            return
+        if not (1 <= short_brk <= 60):
+            await _send_modal_error(interaction, "Short break must be `1–60` minutes.")
+            return
+        if not (0 <= every_n <= 12):
+            await _send_modal_error(interaction, "Long break interval must be `0–12` Pomodoros (`0` disables long breaks).")
+            return
+        if not (0 <= long_brk <= 120):
+            await _send_modal_error(interaction, "Long break duration must be `0–120` minutes.")
+            return
+        if every_n > 0 and long_brk < short_brk:
+            await _send_modal_error(
+                interaction,
+                "Long break duration should be at least as long as your short break (or set interval to `0` to turn off long breaks).",
+            )
+            return
+
+        await self.bot.db.update_user_prefs(
+            interaction.user.id,
+            pomo_focus_mins=focus,
+            pomo_short_break_mins=short_brk,
+            pomo_long_break_every=every_n,
+            pomo_long_break_mins=long_brk,
+        )
+        await self.on_done(interaction)
+

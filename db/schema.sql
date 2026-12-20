@@ -70,6 +70,10 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     mcq_pace_mins REAL NOT NULL DEFAULT 1.0,
     include_meals INTEGER NOT NULL DEFAULT 1,
     energy_order INTEGER NOT NULL DEFAULT 1,
+    pomo_focus_mins INTEGER NOT NULL DEFAULT 50,
+    pomo_short_break_mins INTEGER NOT NULL DEFAULT 10,
+    pomo_long_break_every INTEGER NOT NULL DEFAULT 3,
+    pomo_long_break_mins INTEGER NOT NULL DEFAULT 30,
     morning_dm_enabled INTEGER NOT NULL DEFAULT 0,
     winddown_dm_enabled INTEGER NOT NULL DEFAULT 0,
     last_subject TEXT

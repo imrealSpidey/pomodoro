@@ -58,6 +58,10 @@ async def _sync_plan_schedule_to_db(
         target_sleep_mins=int(prefs.get("target_sleep_mins", 480)),
         include_meals=bool(prefs.get("include_meals", 1)),
         energy_order=bool(prefs.get("energy_order", 1)),
+        pomo_focus_mins=int(prefs.get("pomo_focus_mins", 50)),
+        pomo_short_break_mins=int(prefs.get("pomo_short_break_mins", 10)),
+        pomo_long_break_every=int(prefs.get("pomo_long_break_every", 3)),
+        pomo_long_break_mins=int(prefs.get("pomo_long_break_mins", 30)),
     )
     await bot.db.update_daily_plan(
         int(plan["id"]),
@@ -132,6 +136,13 @@ async def build_planner_embed(
     notes_pct = int(round(float(prefs.get("video_notes_ratio", 0.5)) * 100))
     mcq_pace = float(prefs.get("mcq_pace_mins", 1.0))
     meals_str = "On" if prefs.get("include_meals", 1) else "Off"
+    pomo_focus = int(prefs.get("pomo_focus_mins", 50))
+    pomo_short = int(prefs.get("pomo_short_break_mins", 10))
+    pomo_every = int(prefs.get("pomo_long_break_every", 3))
+    pomo_long = int(prefs.get("pomo_long_break_mins", 30))
+    pomo_str = f"{pomo_focus}/{pomo_short}m"
+    if pomo_every > 0 and pomo_long > 0:
+        pomo_str += f" • {pomo_long}m after {pomo_every}"
 
     embed = discord.Embed(
         title=f"🗓️ {day_label}'s Study Planner ({target_date}){exam_tag}",
@@ -139,9 +150,11 @@ async def build_planner_embed(
     )
 
     header_meta = (
-        f"**Start Time:** `{format_hhmm_12h(plan['start_time'])}`  •  "
+        f"**Start:** `{format_hhmm_12h(plan['start_time'])}`  •  "
+        f"**Pomodoro:** `{pomo_str}`  •  "
+        f"**Meals:** `{meals_str}`\n"
         f"**Video:** `{speed:g}x + {notes_pct}% notes`  •  "
-        f"**MCQ:** `{mcq_pace:g}m/Q`  •  **Meals:** `{meals_str}`"
+        f"**MCQ:** `{mcq_pace:g}m/Q`"
     )
 
     if not tasks:
@@ -150,7 +163,7 @@ async def build_planner_embed(
             "Your agenda is empty! Tap the buttons below to add today's **Video Lectures**, "
             "**QBank Modules**, or **Revision Tasks**, then tap **✨ Generate** to build your timetable."
         )
-        embed.set_footer(text="Tip: Video durations automatically include notes reading time based on your setting.")
+        embed.set_footer(text="Tip: Set your Pomodoro focus & short/long breaks under ⚙️ Routine.")
         return embed, plan, tasks, prefs
 
     # Compute preview/active schedule
@@ -161,6 +174,10 @@ async def build_planner_embed(
         target_sleep_mins=int(prefs.get("target_sleep_mins", 480)),
         include_meals=bool(prefs.get("include_meals", 1)),
         energy_order=bool(prefs.get("energy_order", 1)),
+        pomo_focus_mins=pomo_focus,
+        pomo_short_break_mins=pomo_short,
+        pomo_long_break_every=pomo_every,
+        pomo_long_break_mins=pomo_long,
     )
 
     done_tasks = [t for t in tasks if t["status"] == "done"]
@@ -168,8 +185,8 @@ async def build_planner_embed(
 
     summary_line = (
         f"{header_meta}\n"
-        f"**Study:** `{format_minutes(sched.total_study_mins)}`  •  "
-        f"**Meals/Breaks:** `{format_minutes(sched.total_break_meal_mins)}`  •  "
+        f"**Study:** `{format_minutes(sched.total_study_mins)}` ({sched.pomodoro_count} Pomos)  •  "
+        f"**Breaks/Meals:** `{format_minutes(sched.total_break_meal_mins)}`  •  "
         f"**Finish:** `{format_offset_mins_12h(sched.projected_end_mins)}`\n\n"
         f"{sched.advisory_tip}"
     )
@@ -193,22 +210,59 @@ async def build_planner_embed(
     if plan["is_generated"]:
         timeline_lines: list[str] = []
         task_map = {int(t["id"]): t for t in tasks}
-        for slot in sched.slots:
+        slots = sched.slots
+        i = 0
+        while i < len(slots):
+            slot = slots[i]
             win = f"`{format_offset_mins_12h(slot.start_mins)} – {format_offset_mins_12h(slot.end_mins)}`"
-            if slot.kind == "meal":
-                timeline_lines.append(f"{win} | {slot.title}")
-            elif slot.kind == "break":
+            if slot.kind in ("meal", "long_break"):
+                dur_str = format_minutes(slot.end_mins - slot.start_mins)
+                timeline_lines.append(f"{win} | **{slot.title}** *({dur_str})*")
+                i += 1
+            elif slot.kind == "short_break":
                 timeline_lines.append(f"{win} | *{slot.title}*")
+                i += 1
             else:
                 t = task_map.get(slot.task_id or -1)
                 icon = "▶️" if (t and t["status"] == "in_progress") else "⬜"
-                bdown = f" *({slot.breakdown})*" if slot.breakdown else f" *({format_minutes(slot.end_mins - slot.start_mins)})*"
-                timeline_lines.append(f"{icon} {win} | **{slot.title}**{bdown}")
-        embed.add_field(
-            name="📋 Today's Timetable & To-Do",
-            value="\n".join(timeline_lines[:18]) if timeline_lines else "All tasks complete! 🎉",
-            inline=False,
-        )
+                block_tag = f" `[Pomo {slot.block_index}/{slot.block_total}]`" if slot.block_total > 1 else ""
+                dur_mins = slot.end_mins - slot.start_mins
+                break_suffix = ""
+                if i + 1 < len(slots) and slots[i + 1].kind == "short_break":
+                    sb = slots[i + 1]
+                    break_suffix = f" · ☕ `{sb.end_mins - sb.start_mins}m`"
+                    i += 2
+                else:
+                    i += 1
+                timeline_lines.append(
+                    f"{icon} {win} | **{slot.title}**{block_tag} *({dur_mins}m)*{break_suffix}"
+                )
+
+        if not timeline_lines:
+            embed.add_field(
+                name="📋 Today's Timetable & To-Do",
+                value="All tasks complete! 🎉",
+                inline=False,
+            )
+        else:
+            chunks: list[list[str]] = []
+            cur_chunk: list[str] = []
+            cur_len = 0
+            for line in timeline_lines:
+                add_len = len(line) + (1 if cur_chunk else 0)
+                if cur_chunk and cur_len + add_len > 950:
+                    chunks.append(cur_chunk)
+                    cur_chunk = [line]
+                    cur_len = len(line)
+                else:
+                    cur_chunk.append(line)
+                    cur_len += add_len
+            if cur_chunk:
+                chunks.append(cur_chunk)
+
+            for idx, chunk in enumerate(chunks[:6]):
+                field_name = "📋 Today's Timetable & To-Do" if idx == 0 else f"📋 Timetable (cont. {idx + 1})"
+                embed.add_field(name=field_name, value="\n".join(chunk), inline=False)
     else:
         draft_lines: list[str] = []
         for idx, t in enumerate(tasks, start=1):
@@ -474,6 +528,34 @@ async def _complete_task_flow(
         await open_planner_for_user(bot, interaction, day_offset=day_offset, edit_existing=True)
 
 
+def build_routine_embed(prefs: dict[str, Any]) -> discord.Embed:
+    pomo_focus = int(prefs.get("pomo_focus_mins", 50))
+    pomo_short = int(prefs.get("pomo_short_break_mins", 10))
+    pomo_every = int(prefs.get("pomo_long_break_every", 3))
+    pomo_long = int(prefs.get("pomo_long_break_mins", 30))
+    wake_str = format_hhmm_12h(prefs.get("wake_time", "06:00"))
+    sleep_h = int(prefs.get("target_sleep_mins", 480)) / 60
+    goal_h = int(prefs.get("daily_goal_mins", 600)) / 60
+
+    long_brk_str = (
+        f"**{pomo_long}m** after every **{pomo_every}** Pomodoros"
+        if pomo_every > 0 and pomo_long > 0
+        else "Disabled"
+    )
+    embed = discord.Embed(
+        title="⚙️ My Routine & Study Pace Preferences",
+        description=(
+            "Customize your **Pomodoro cycles**, **short/long breaks**, **MCQ speed**, **meal breaks**, "
+            "and optional DM nudges. Healthy sleep (~8h) is encouraged, never forced.\n\n"
+            f"⏱️ **Focus / Short Break:** `{pomo_focus}m Focus` / `{pomo_short}m Short Break`\n"
+            f"🌿 **Long Break:** {long_brk_str}\n"
+            f"🛏️ **Routine Targets:** Wake `{wake_str}` • Sleep `{sleep_h:g}h` • Goal `{goal_h:g}h/day`"
+        ),
+        colour=discord.Colour.blurple(),
+    )
+    return embed
+
+
 class RoutineOptionsView(discord.ui.View):
     def __init__(self, bot: StudyBot, guild_id: int, user_id: int, prefs: dict[str, Any], day_offset: int):
         super().__init__(timeout=180)
@@ -483,6 +565,15 @@ class RoutineOptionsView(discord.ui.View):
         self.prefs = prefs
         self.day_offset = day_offset
         self._sync_labels()
+
+    async def _maybe_resync_generated_plan(self) -> None:
+        gs = await self.bot.db.get_guild_settings(self.guild_id)
+        today_obj = get_study_date(tz_name=gs["timezone"], reset_hour=int(gs["day_reset_hour"]))
+        target_date = (today_obj + timedelta(days=self.day_offset)).isoformat()
+        plan = await self.bot.db.get_daily_plan(self.guild_id, self.user_id, target_date)
+        if plan and plan["is_generated"]:
+            tasks = await self.bot.db.get_plan_tasks(int(plan["id"]))
+            await _sync_plan_schedule_to_db(self.bot, self.guild_id, self.user_id, plan, tasks, self.prefs)
 
     def _sync_labels(self) -> None:
         self.toggle_meals.label = f"🍽️ Meal Breaks: {'ON' if self.prefs.get('include_meals', 1) else 'OFF'}"
@@ -516,43 +607,63 @@ class RoutineOptionsView(discord.ui.View):
                     await self.bot.db.update_plan_task(
                         int(t["id"]), mcq_pace_mins=pace, estimated_study_mins=solve_m, total_mins=total_m
                     )
+        await self._maybe_resync_generated_plan()
         self._sync_labels()
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(embed=build_routine_embed(self.prefs), view=self)
 
     @discord.ui.button(label="🍽️ Meal Breaks", style=discord.ButtonStyle.secondary, row=1)
     async def toggle_meals(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         val = 0 if self.prefs.get("include_meals", 1) else 1
         self.prefs = await self.bot.db.update_user_prefs(self.user_id, include_meals=val)
+        await self._maybe_resync_generated_plan()
         self._sync_labels()
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(embed=build_routine_embed(self.prefs), view=self)
 
     @discord.ui.button(label="⚡ Videos-First Order", style=discord.ButtonStyle.secondary, row=1)
     async def toggle_energy(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         val = 0 if self.prefs.get("energy_order", 1) else 1
         self.prefs = await self.bot.db.update_user_prefs(self.user_id, energy_order=val)
+        await self._maybe_resync_generated_plan()
         self._sync_labels()
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(embed=build_routine_embed(self.prefs), view=self)
 
     @discord.ui.button(label="⏰ Late Nudges", style=discord.ButtonStyle.secondary, row=1)
     async def toggle_late(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         val = 0 if self.prefs.get("late_reminders_enabled", 1) else 1
         self.prefs = await self.bot.db.update_user_prefs(self.user_id, late_reminders_enabled=val)
         self._sync_labels()
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(embed=build_routine_embed(self.prefs), view=self)
 
     @discord.ui.button(label="☀️ 6 AM DM Nudge", style=discord.ButtonStyle.secondary, row=2)
     async def toggle_morning_dm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         val = 0 if self.prefs.get("morning_dm_enabled", 0) else 1
         self.prefs = await self.bot.db.update_user_prefs(self.user_id, morning_dm_enabled=val)
         self._sync_labels()
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(embed=build_routine_embed(self.prefs), view=self)
 
     @discord.ui.button(label="🌙 9:30 PM Wind-Down DM", style=discord.ButtonStyle.secondary, row=2)
     async def toggle_winddown_dm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         val = 0 if self.prefs.get("winddown_dm_enabled", 0) else 1
         self.prefs = await self.bot.db.update_user_prefs(self.user_id, winddown_dm_enabled=val)
         self._sync_labels()
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(embed=build_routine_embed(self.prefs), view=self)
+
+    @discord.ui.button(label="⏱️ Pomodoro & Breaks", style=discord.ButtonStyle.primary, row=3)
+    async def edit_pomo_breaks(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        from ui.modals import PomodoroRoutineModal
+
+        async def _after(sub_inter: discord.Interaction) -> None:
+            self.prefs = await self.bot.db.get_user_prefs(self.user_id)
+            await self._maybe_resync_generated_plan()
+            self._sync_labels()
+            await sub_inter.response.edit_message(embed=build_routine_embed(self.prefs), view=self)
+
+        modal = PomodoroRoutineModal(self.bot, _after)
+        modal.focus_mins.default = str(int(self.prefs.get("pomo_focus_mins", 50)))
+        modal.short_break_mins.default = str(int(self.prefs.get("pomo_short_break_mins", 10)))
+        modal.long_break_every.default = str(int(self.prefs.get("pomo_long_break_every", 3)))
+        modal.long_break_mins.default = str(int(self.prefs.get("pomo_long_break_mins", 30)))
+        await interaction.response.send_modal(modal)
 
     @discord.ui.button(label="🛏️ Wake / Sleep / Goal", style=discord.ButtonStyle.primary, row=3)
     async def edit_wake_sleep(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -560,8 +671,9 @@ class RoutineOptionsView(discord.ui.View):
 
         async def _after(sub_inter: discord.Interaction) -> None:
             self.prefs = await self.bot.db.get_user_prefs(self.user_id)
+            await self._maybe_resync_generated_plan()
             self._sync_labels()
-            await sub_inter.response.edit_message(view=self)
+            await sub_inter.response.edit_message(embed=build_routine_embed(self.prefs), view=self)
 
         modal = RoutineSettingsModal(self.bot, _after)
         modal.wake_time.default = format_hhmm_12h(self.prefs.get("wake_time", "06:00"))
@@ -772,14 +884,7 @@ class PlannerView(discord.ui.View):
     @discord.ui.button(label="⚙️ Routine", style=discord.ButtonStyle.secondary, row=4)
     async def routine_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         prefs = await self.bot.db.get_user_prefs(self.user_id)
-        embed = discord.Embed(
-            title="⚙️ My Routine & Study Pace Preferences",
-            description=(
-                "Customize your MCQ speed, meal breaks, wake/sleep advisory targets, and optional DM nudges.\n"
-                "Healthy sleep (~8h) is encouraged, never forced."
-            ),
-            colour=discord.Colour.blurple(),
-        )
+        embed = build_routine_embed(prefs)
         view = RoutineOptionsView(self.bot, self.guild_id, self.user_id, prefs, self.day_offset)
         await interaction.response.edit_message(embed=embed, view=view)
 

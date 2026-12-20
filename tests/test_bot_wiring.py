@@ -13,7 +13,7 @@ from ui.checkin_view import (
     build_start_late_view,
     build_task_late_view,
 )
-from ui.planner_view import PlannerView
+from ui.planner_view import PlannerView, RoutineOptionsView, build_planner_embed
 from ui.setup_view import (
     CamRoomConfigView,
     EditPublicRoomView,
@@ -79,7 +79,34 @@ async def test_bot_wiring_commands_and_views(tmp_path: Path):
         )
         tasks = await bot.db.get_plan_tasks(int(plan["id"]))
         prefs = await bot.db.get_user_prefs(99)
+        assert (
+            prefs["pomo_focus_mins"],
+            prefs["pomo_short_break_mins"],
+            prefs["pomo_long_break_every"],
+            prefs["pomo_long_break_mins"],
+        ) == (50, 10, 3, 30)
+        routine_view = RoutineOptionsView(bot, 1, 99, prefs, 0)
+        assert len(routine_view.children) == 9
+        assert all(0 <= (item.row or 0) <= 4 for item in routine_view.children)
         planner_view = PlannerView(bot, 1, 99, plan, tasks, prefs, 0)
         # With task_select added on Row 1, all 13 items fit cleanly across Discord rows 0..4
         assert len(planner_view.children) == 13
         assert all(0 <= (item.row or 0) <= 4 for item in planner_view.children)
+
+        await bot.db.add_plan_task(
+            plan_id=int(plan["id"]),
+            task_type="qbank",
+            title="Surgery 400 MCQs",
+            subject="Surgery",
+            module_count=4,
+            mcq_count=400,
+            mcq_pace_mins=0.8,
+            estimated_study_mins=320,
+            total_mins=320,
+        )
+        await bot.db.update_daily_plan(int(plan["id"]), start_time="10:50", is_generated=1)
+        fake_user = SimpleNamespace(id=99, display_name="Student")
+        embed, _, _, _ = await build_planner_embed(bot, 1, fake_user, 0)  # type: ignore[arg-type]
+        assert embed.fields
+        assert all(len(f.value or "") <= 1024 for f in embed.fields)
+        assert "Pomo" in (embed.description or "") and "[Pomo 1/" in "\n".join(f.value or "" for f in embed.fields)

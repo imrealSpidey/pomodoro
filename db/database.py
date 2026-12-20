@@ -83,6 +83,10 @@ class Database:
             ("guild_settings", "video_exempt_role_id", "INTEGER"),
             ("pomodoro_rooms", "require_video", "INTEGER NOT NULL DEFAULT 0"),
             ("user_preferences", "display_name", "TEXT"),
+            ("user_preferences", "pomo_focus_mins", "INTEGER NOT NULL DEFAULT 50"),
+            ("user_preferences", "pomo_short_break_mins", "INTEGER NOT NULL DEFAULT 10"),
+            ("user_preferences", "pomo_long_break_every", "INTEGER NOT NULL DEFAULT 3"),
+            ("user_preferences", "pomo_long_break_mins", "INTEGER NOT NULL DEFAULT 30"),
         ]
         for table, column, col_def in migrations:
             async with conn.execute(f"PRAGMA table_info({table})") as cur:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from services.duration_parser import format_hhmm_12h, format_minutes
@@ -29,10 +29,10 @@ MCQ_PACE_CHOICES: list[tuple[float, str]] = [
 
 MEAL_WINDOWS: list[tuple[str, int, int, int]] = [
     # (label, preferred_start_mins, duration_mins, latest_trigger_mins)
-    ("🍳 Breakfast & Reset", 8 * 60, 30, 9 * 60),
-    ("🍱 Lunch & Rest", 13 * 60, 45, 14 * 60 + 30),
-    ("☕ Evening Chai / Stretch", 17 * 60 + 15, 20, 18 * 60 + 15),
-    ("🍽️ Dinner & Break", 20 * 60 + 30, 45, 21 * 60 + 30),
+    ("🍳 Breakfast", 8 * 60, 30, 9 * 60 + 30),
+    ("🍱 Lunch", 13 * 60, 45, 14 * 60 + 30),
+    ("☕ Evening Chai / Rest", 17 * 60 + 15, 20, 18 * 60 + 30),
+    ("🍽️ Dinner", 20 * 60 + 30, 45, 22 * 60),
 ]
 
 
@@ -87,23 +87,41 @@ def estimate_qbank_task(
     return solve_mins, solve_mins + review
 
 
+def split_into_pomodoro_chunks(total_mins: int, focus_mins: int) -> list[int]:
+    """
+    Split a task duration into human Pomodoro Focus blocks of <= focus_mins.
+    Absorbs tiny <=10m tails into the final block to avoid awkward 5m micro-blocks.
+    """
+    total_mins = max(5, int(total_mins))
+    focus_mins = max(10, int(focus_mins))
+    if total_mins <= focus_mins + 10:
+        return [total_mins]
+
+    chunks: list[int] = []
+    rem = total_mins
+    while rem > focus_mins + 10:
+        chunks.append(focus_mins)
+        rem -= focus_mins
+    if rem > 0:
+        if rem <= focus_mins:
+            chunks.append(rem)
+        else:
+            chunks.append(focus_mins)
+            chunks.append(rem - focus_mins)
+    return chunks
+
+
 @dataclass
 class ScheduleSlot:
-    kind: str  # 'task' | 'meal' | 'break'
+    kind: str  # 'task' | 'short_break' | 'long_break' | 'meal'
     title: str
     start_mins: int
     end_mins: int
     task_id: int | None = None
     task_type: str | None = None
     breakdown: str | None = None
-
-    @property
-    def start_hhmm(self) -> str:
-        return mins_to_hhmm(self.start_mins)
-
-    @property
-    def end_hhmm(self) -> str:
-        return mins_to_hhmm(self.end_mins)
+    block_index: int = 1
+    block_total: int = 1
 
 
 @dataclass
@@ -114,9 +132,11 @@ class ScheduleResult:
     projected_end_mins: int
     total_study_mins: int
     total_break_meal_mins: int
+    pomodoro_count: int
     advisory_tip: str
     is_past_midnight: bool
     is_tight_sleep: bool
+    task_windows: dict[int, tuple[int, int, int]] = field(default_factory=dict)  # task_id -> (start_m, end_m, blocks)
 
 
 def build_schedule_advisory(
@@ -140,18 +160,18 @@ def build_schedule_advisory(
 
     if projected_end_mins > 24 * 60:
         return (
-            f"🌙 **Sleep & Pacing Tip:** At this load, your day finishes around **{end_label}** "
+            f"🌙 **Sleep & Pacing Tip:** With realistic Pomodoro, meal, and long breaks, this finishes around **{end_label}** "
             f"(leaving ~{avail_str} before {wake_label}). Consistent sleep locks in memory from today's lectures—"
-            f"feel free to move 1 task to tomorrow or adjust lecture speed if today feels heavy!",
+            f"consider moving 1 task to tomorrow if today feels heavy!",
             True,
             True,
         )
 
     if sleep_available_mins < target_sleep_mins - 30:
         return (
-            f"💡 **Routine Tip:** You're projected to wrap up around **{end_label}** "
-            f"(~{avail_str} before a {wake_label} wake-up; ideal wind-down is around {ideal_label}). "
-            f"Protect your rest when you can—skip non-essential tasks if you get tired!",
+            f"💡 **Routine Tip:** Projected finish is **{end_label}** "
+            f"(~{avail_str} before {wake_label}; ideal wind-down is around {ideal_label}). "
+            f"Protect your rest when you can—defer non-essential items if tired!",
             False,
             True,
         )
@@ -171,9 +191,14 @@ def generate_schedule(
     target_sleep_mins: int = 480,
     include_meals: bool = True,
     energy_order: bool = True,
+    pomo_focus_mins: int = 50,
+    pomo_short_break_mins: int = 10,
+    pomo_long_break_every: int = 3,
+    pomo_long_break_mins: int = 30,
 ) -> ScheduleResult:
     """
-    Allocate pending/in_progress tasks onto a realistic FMG timetable starting at start_hhmm.
+    Allocate pending/in_progress tasks into human Pomodoro focus chunks with personalized
+    short breaks, periodic long breaks, and timely meal windows.
     """
     active_tasks = [t for t in tasks if t["status"] in ("pending", "in_progress")]
 
@@ -195,35 +220,29 @@ def generate_schedule(
     cursor = start_mins
     slots: list[ScheduleSlot] = []
     task_updates: list[tuple[int, str, str, int]] = []
+    task_windows: dict[int, tuple[int, int, int]] = {}
 
     used_meals: set[str] = set()
     total_study_mins = 0
     total_break_meal_mins = 0
+    pomodoro_count = 0
+    blocks_since_long = 0
 
-    def _maybe_insert_meal(cur: int) -> int:
+    def _due_meal(cur: int) -> tuple[str, int, int] | None:
         if not include_meals:
-            return cur
+            return None
         for label, meal_pref, meal_dur, meal_latest in MEAL_WINDOWS:
             if label in used_meals:
                 continue
-            # If the meal is happening right now or just came due within the active window
-            if start_mins <= meal_latest and cur >= meal_pref - 15 and cur <= meal_latest + 30:
-                used_meals.add(label)
-                m_start = max(cur, meal_pref) if cur < meal_pref and (meal_pref - cur) <= 15 else cur
-                m_end = m_start + meal_dur
-                slots.append(ScheduleSlot(kind="meal", title=label, start_mins=m_start, end_mins=m_end))
-                nonlocal total_break_meal_mins
-                total_break_meal_mins += meal_dur
-                return m_end
-        return cur
+            if start_mins <= meal_latest and (meal_pref - 25) <= cur <= meal_latest:
+                return label, meal_pref, meal_dur
+        return None
 
-    for idx, task in enumerate(ordered):
-        cursor = _maybe_insert_meal(cursor)
+    # Expand ordered tasks into individual Pomodoro focus blocks so breaks & meals fall naturally
+    flat_blocks: list[tuple[int, dict[str, Any], int, int, int, str | None]] = []
+    for order_idx, task in enumerate(ordered, start=1):
         dur = max(5, int(task["total_mins"]))
-        t_start = cursor
-        t_end = t_start + dur
-
-        # Build concise breakdown text for display
+        chunks = split_into_pomodoro_chunks(dur, pomo_focus_mins)
         breakdown: str | None = None
         if task["task_type"] == "video":
             w_m = int(task.get("estimated_study_mins", 0))
@@ -239,31 +258,102 @@ def generate_schedule(
                 part += f" + {qrev}m review"
             breakdown = part
 
+        for b_idx, c_mins in enumerate(chunks, start=1):
+            flat_blocks.append((order_idx, task, b_idx, len(chunks), c_mins, breakdown))
+
+    task_start_map: dict[int, int] = {}
+    task_end_map: dict[int, int] = {}
+    task_order_map: dict[int, int] = {}
+    task_blocks_map: dict[int, int] = {}
+
+    for flat_idx, (order_idx, task, b_idx, b_total, chunk_mins, breakdown) in enumerate(flat_blocks):
+        tid = int(task["id"])
+        # Insert meal right at start if already inside a meal window before beginning
+        if flat_idx == 0:
+            due = _due_meal(cursor)
+            if due is not None and cursor >= due[1] - 5:
+                m_label, _, m_dur = due
+                used_meals.add(m_label)
+                slots.append(ScheduleSlot(kind="meal", title=m_label, start_mins=cursor, end_mins=cursor + m_dur))
+                total_break_meal_mins += m_dur
+                cursor += m_dur
+
+        b_start = cursor
+        b_end = b_start + chunk_mins
         slots.append(
             ScheduleSlot(
                 kind="task",
                 title=task["title"],
-                start_mins=t_start,
-                end_mins=t_end,
-                task_id=int(task["id"]),
+                start_mins=b_start,
+                end_mins=b_end,
+                task_id=tid,
                 task_type=task["task_type"],
                 breakdown=breakdown,
+                block_index=b_idx,
+                block_total=b_total,
             )
         )
-        task_updates.append((int(task["id"]), mins_to_hhmm(t_start), mins_to_hhmm(t_end), idx + 1))
-        total_study_mins += dur
-        cursor = t_end
+        if tid not in task_start_map:
+            task_start_map[tid] = b_start
+            task_order_map[tid] = order_idx
+            task_blocks_map[tid] = b_total
+        task_end_map[tid] = b_end
 
-        # Insert a 10m break between consecutive study tasks unless a meal immediately follows
-        if idx < len(ordered) - 1:
-            after_meal = _maybe_insert_meal(cursor)
-            if after_meal > cursor:
-                cursor = after_meal
-            else:
-                b_end = cursor + 10
-                slots.append(ScheduleSlot(kind="break", title="💧 Stretch & Water Break", start_mins=cursor, end_mins=b_end))
-                total_break_meal_mins += 10
-                cursor = b_end
+        cursor = b_end
+        total_study_mins += chunk_mins
+        pomodoro_count += 1
+        blocks_since_long += 1
+
+        # Insert appropriate break after each Focus block except the final block of the day
+        is_last_block = flat_idx == len(flat_blocks) - 1
+        if not is_last_block:
+            long_due = pomo_long_break_every > 0 and blocks_since_long >= pomo_long_break_every and pomo_long_break_mins > 0
+            due = _due_meal(cursor)
+            if due is not None:
+                m_label, _, m_dur = due
+                used_meals.add(m_label)
+                if long_due:
+                    brk_dur = max(m_dur, pomo_long_break_mins)
+                    title = f"{m_label} & Long Break"
+                    blocks_since_long = 0
+                else:
+                    brk_dur = m_dur
+                    title = m_label
+                    blocks_since_long = 0  # Meal naturally resets short-break cycle
+                slots.append(ScheduleSlot(kind="meal", title=title, start_mins=cursor, end_mins=cursor + brk_dur))
+                total_break_meal_mins += brk_dur
+                cursor += brk_dur
+            elif long_due:
+                brk_dur = pomo_long_break_mins
+                slots.append(
+                    ScheduleSlot(
+                        kind="long_break",
+                        title=f"🛋️ Long Break ({brk_dur}m)",
+                        start_mins=cursor,
+                        end_mins=cursor + brk_dur,
+                    )
+                )
+                total_break_meal_mins += brk_dur
+                cursor += brk_dur
+                blocks_since_long = 0
+            elif pomo_short_break_mins > 0:
+                brk_dur = pomo_short_break_mins
+                slots.append(
+                    ScheduleSlot(
+                        kind="short_break",
+                        title=f"☕ Short Break ({brk_dur}m)",
+                        start_mins=cursor,
+                        end_mins=cursor + brk_dur,
+                    )
+                )
+                total_break_meal_mins += brk_dur
+                cursor += brk_dur
+
+    for tid in task_start_map:
+        s_m = task_start_map[tid]
+        e_m = task_end_map[tid]
+        task_updates.append((tid, mins_to_hhmm(s_m), mins_to_hhmm(e_m), task_order_map[tid]))
+        task_windows[tid] = (s_m, e_m, task_blocks_map[tid])
 
     advisory_tip, is_past_midnight, is_tight_sleep = build_schedule_advisory(
         projected_end_mins=cursor,
@@ -278,7 +368,9 @@ def generate_schedule(
         projected_end_mins=cursor,
         total_study_mins=total_study_mins,
         total_break_meal_mins=total_break_meal_mins,
+        pomodoro_count=pomodoro_count,
         advisory_tip=advisory_tip,
         is_past_midnight=is_past_midnight,
         is_tight_sleep=is_tight_sleep,
+        task_windows=task_windows,
     )
