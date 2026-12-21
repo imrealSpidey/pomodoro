@@ -11,8 +11,9 @@ import discord
 from db.database import Database, get_study_date_str, parse_iso_utc, utc_now
 from services.card_renderer import render_timer_card
 from services.duration_parser import format_minutes, format_seconds
-from services.scheduler import task_remaining_mins
+from services.scheduler import task_is_timed, task_remaining_mins
 from services.study_tracker import StudyTracker
+from services.syllabus import format_subject_topic, normalize_subject
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +181,7 @@ class PersonalTimerEngine:
         active = [dict(t) for t in tasks if t["status"] in ("pending", "in_progress")]
         active.sort(key=lambda t: (0 if t["status"] == "in_progress" else 1, int(t.get("sort_order", 0)), int(t["id"])))
         for t in active:
+            t["is_timed"] = task_is_timed(t)
             t["remaining_mins"] = task_remaining_mins(t)
         return active
 
@@ -191,6 +193,7 @@ class PersonalTimerEngine:
         stage_state: str,
         linked_task_id: int | None,
         subject: str | None,
+        topic: str | None = None,
     ) -> None:
         """Promote a pending debounced join into a live session right when a user explicitly starts studying."""
         key = (guild_id, user_id)
@@ -212,11 +215,12 @@ class PersonalTimerEngine:
                     focus_secs=0,
                     break_secs=0,
                     subject_tag=subject,
+                    topic_tag=topic,
                     linked_task_id=linked_task_id,
                 )
 
     def _compute_focus_block_mins(self, default_focus_mins: int, task: dict[str, Any] | None) -> int:
-        if task is None:
+        if task is None or not task_is_timed(task):
             return max(1, int(default_focus_mins))
         rem = task_remaining_mins(task)
         if rem <= 0 or rem >= default_focus_mins:
@@ -264,16 +268,20 @@ class PersonalTimerEngine:
                 if pending_tasks:
                     lines = []
                     for t in pending_tasks[:4]:
-                        rem_str = format_minutes(int(t["remaining_mins"]))
                         done_s = int(t.get("logged_focus_secs", 0)) // 60
-                        prog = f" • `{format_minutes(done_s)} done`" if done_s > 0 else ""
-                        lines.append(f"• **{t['title']}** — `{rem_str} left`{prog}")
+                        if task_is_timed(t):
+                            rem_str = format_minutes(int(t["remaining_mins"]))
+                            prog = f" • `{format_minutes(done_s)} done`" if done_s > 0 else ""
+                            lines.append(f"• **{t['title']}** — `{rem_str} left`{prog}")
+                        else:
+                            prog = f" — `{format_minutes(done_s)} focused`" if done_s > 0 else " — `untimed`"
+                            lines.append(f"• **{t['title']}**{prog}")
                     desc = (
                         f"Welcome to **{channel.name}**, {member.mention}!\n"
-                        f"Pick which task from Today's To-Do you're working on—I'll run your **{focus_m}/{short_m}m** "
-                        f"personal Pomodoro clock and deduct your focus time automatically:\n\n"
+                        f"Pick which task from Today's `/plan` you're working on—I'll run your **{focus_m}/{short_m}m** "
+                        f"personal Pomodoro clock and credit your focus time automatically:\n\n"
                         + "\n".join(lines)
-                        + f"\n\n*Tap one below — or **General Study** starts automatically <t:{int(auto_at.timestamp())}:R>.*"
+                        + f"\n\n*Tap one below — or **Free Study** starts automatically <t:{int(auto_at.timestamp())}:R>.*"
                     )
                 else:
                     desc = (
@@ -443,14 +451,28 @@ class PersonalTimerEngine:
         sess_focus = int(info["focus_secs"]) if info else 0
         if task is not None:
             logged_mins = int(task.get("logged_focus_secs", 0)) // 60
-            rem_m = task_remaining_mins(task)
-            task_line = (
-                f"\n📌 **Linked Task:** {task['title']} (`{format_minutes(logged_mins)} done` • **`{format_minutes(rem_m)} left`**)"
-            )
-            card_subj = f"{task['title'][:22]} ({format_minutes(rem_m)} left)"
+            if task_is_timed(task):
+                rem_m = task_remaining_mins(task)
+                task_line = (
+                    f"\n📌 **Linked Task:** {task['title']} (`{format_minutes(logged_mins)} done` • **`{format_minutes(rem_m)} left`**)"
+                )
+                card_subj = f"{task['title'][:22]} ({format_minutes(rem_m)} left)"
+            else:
+                task_line = (
+                    f"\n📌 **Linked Task:** {task['title']} (`{format_minutes(logged_mins)} focused`)"
+                )
+                card_subj = (
+                    f"{task['title'][:22]} ({format_minutes(logged_mins)})"
+                    if logged_mins > 0
+                    else task["title"][:24]
+                )
         else:
-            subj_label = (info.get("subject_tag") if info else None) or "General Study"
-            task_line = f"\n🎯 **Mode:** {subj_label} *(Free Study — use `📌 Link` or `♻️ Allot` anytime)*"
+            subj_label = (
+                format_subject_topic(info.get("subject_tag"), info.get("topic_tag"))
+                if info and info.get("subject_tag")
+                else "Free Study"
+            )
+            task_line = f"\n🎯 **Mode:** {subj_label} *(Free Study — use `📌 Switch` or `♻️ Allot` anytime)*"
             card_subj = subj_label[:24]
 
         free_secs = await self.tracker.get_unallocated_focus_secs_with_live(guild_id, user_id)
@@ -552,7 +574,13 @@ class PersonalTimerEngine:
             if task is not None and task["status"] == "pending":
                 task = await self.db.update_plan_task(int(task["id"]), status="in_progress")
 
-            subj = task["title"][:40] if task is not None else prefs.get("last_subject")
+            if task is not None:
+                raw_s = task.get("subject") or task["title"]
+                subj: str | None = (normalize_subject(str(raw_s)) or str(raw_s).strip())[:80]
+                topic: str | None = str(task["topic"]).strip()[:80] if task.get("topic") else None
+            else:
+                subj = prefs.get("last_subject")
+                topic = prefs.get("last_topic")
             prev_state = str(pt["state"])
             if prev_state in ("focus", "break"):
                 await self.tracker.checkpoint_user(guild_id, user_id, prev_state, "focus")
@@ -564,12 +592,14 @@ class PersonalTimerEngine:
                     "focus",
                     int(task["id"]) if task else None,
                     subj,
+                    topic=topic,
                 )
 
             await self.tracker.set_subject(
                 guild_id,
                 user_id,
                 subj,
+                topic=topic,
                 linked_task_id=int(task["id"]) if task else None,
                 credit_existing_focus=credit_existing,
             )
@@ -815,18 +845,21 @@ class PersonalTimerEngine:
 
         if task is not None and prev_state == "focus":
             logged_m = int(task.get("logged_focus_secs", 0)) // 60
-            rem_m = task_remaining_mins(task)
-            if rem_m <= 0:
-                desc += (
-                    f"\n\n🎉 **Planned time reached for `{task['title']}`!** "
-                    f"({format_minutes(logged_m)} logged)\n"
-                    "Tap **✅ Mark Task Done** below, or **➕ +15m Extra** if still wrapping up."
-                )
+            if task_is_timed(task):
+                rem_m = task_remaining_mins(task)
+                if rem_m <= 0:
+                    desc += (
+                        f"\n\n🎉 **Planned time reached for `{task['title']}`!** "
+                        f"({format_minutes(logged_m)} logged)\n"
+                        "Tap **✅ Mark Task Done** below, or **➕ +15m Extra** if still wrapping up."
+                    )
+                else:
+                    desc += (
+                        f"\n\n📌 **{task['title']}:** `{format_minutes(logged_m)} done` • "
+                        f"**`{format_minutes(rem_m)} left`**"
+                    )
             else:
-                desc += (
-                    f"\n\n📌 **{task['title']}:** `{format_minutes(logged_m)} done` • "
-                    f"**`{format_minutes(rem_m)} left`**"
-                )
+                desc += f"\n\n📌 **{task['title']}:** `{format_minutes(logged_m)} focused`"
         elif task is None and prev_state == "focus":
             free_secs = await self.tracker.get_unallocated_focus_secs_with_live(guild_id, user_id)
             pending = await self.get_pending_todo_tasks(guild_id, user_id)
@@ -969,11 +1002,16 @@ class PersonalTimerEngine:
             if pt and pt.get("linked_task_id"):
                 t = await self.db.get_plan_task(int(pt["linked_task_id"]))
                 if t:
-                    logged_total_secs = int(t.get("logged_focus_secs", 0))
-                    rem_m = max(0, int(t["total_mins"]) - (logged_total_secs // 60))
-                    task_part = f" • **{t['title'][:32]}** (`{format_minutes(rem_m)} left`)"
+                    logged_m = int(t.get("logged_focus_secs", 0)) // 60
+                    if task_is_timed(t):
+                        rem_m = task_remaining_mins(t)
+                        task_part = f" • **{t['title'][:32]}** (`{format_minutes(rem_m)} left`)"
+                    else:
+                        prog_s = f"{format_minutes(logged_m)} focused" if logged_m > 0 else "untimed"
+                        task_part = f" • **{t['title'][:32]}** (`{prog_s}`)"
             elif info and info.get("subject_tag"):
-                task_part = f" • `{info['subject_tag']}`"
+                lbl = format_subject_topic(info.get("subject_tag"), info.get("topic_tag"))
+                task_part = f" • `{lbl[:36]}`"
 
             if state in ("focus", "break") and pt and pt.get("stage_ends_at"):
                 ends_at = parse_iso_utc(pt["stage_ends_at"]) or now
@@ -1001,7 +1039,7 @@ class PersonalTimerEngine:
                 inline=False,
             )
 
-        embed.set_footer(text="Customize your default Focus / Short & Long Breaks anytime in /plan → ⚙️ Routine.")
+        embed.set_footer(text="Customize your default Focus / Short & Long Breaks anytime in /plan → ⚙️ Preferences.")
         view = self.roster_view_factory(room) if self.roster_view_factory else None
         return {"embed": embed, "view": view}
 

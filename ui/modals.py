@@ -1,14 +1,20 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 import discord
 
-from db.database import get_study_date_str, utc_now
-from services.duration_parser import format_hhmm_12h, format_minutes, parse_clock_time, parse_duration_minutes, parse_mcq_score
+from db.database import get_study_date_str, parse_iso_utc, utc_now
+from services.duration_parser import (
+    parse_duration_minutes,
+    parse_mcq_score,
+    parse_optional_notes_input,
+    parse_reminder_datetime,
+)
 from services.scheduler import estimate_qbank_task, estimate_video_task
+from services.syllabus import normalize_subject
 
 if TYPE_CHECKING:
     from bot import StudyBot
@@ -22,26 +28,13 @@ async def _send_modal_error(interaction: discord.Interaction, message: str) -> N
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-class SubjectModal(discord.ui.Modal, title="Set Current Study Subject"):
-    subject = discord.ui.TextInput(
-        label="What are you studying right now?",
-        placeholder="e.g. Pathology - Inflammation, Marrow QBank (leave blank to clear)",
-        required=False,
-        max_length=40,
-    )
-
-    def __init__(self, bot: StudyBot, guild_id: int, channel_id: int):
-        super().__init__()
-        self.bot = bot
-        self.guild_id = guild_id
-        self.channel_id = channel_id
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        val = self.subject.value.strip() or None
-        await self.bot.tracker.set_subject(self.guild_id, interaction.user.id, val)
-        await self.bot.engine.refresh_status_message(self.channel_id, repost=False, ping_members=False)
-        msg = f"📚 Study subject set to **{val}**." if val else "🧹 Study subject cleared."
-        await interaction.response.send_message(msg, ephemeral=True)
+def _target_local_date(plan_date_str: str, tz_name: str, day_offset: int) -> tuple[datetime, datetime | None]:
+    tz = ZoneInfo(tz_name)
+    now_local = utc_now().astimezone(tz)
+    if day_offset <= 0:
+        return now_local, None
+    d = date.fromisoformat(plan_date_str)
+    return now_local, datetime(d.year, d.month, d.day, 9, 0, tzinfo=tz)
 
 
 class CustomPomodoroModal(discord.ui.Modal, title="Custom Pomodoro Intervals"):
@@ -108,9 +101,104 @@ class RenameRoomModal(discord.ui.Modal, title="Rename Study Room"):
         await interaction.followup.send(f"✏️ Room name updated to **{name}**.", ephemeral=True)
 
 
-class VideoLectureModal(discord.ui.Modal, title="Add Video Lectures (+ Auto Notes Time)"):
-    topic = discord.ui.TextInput(
-        label="Subject / Lecture Topic",
+class CustomTopicModal(discord.ui.Modal, title="Create Custom Topic"):
+    topic_name = discord.ui.TextInput(
+        label="New Topic Name",
+        placeholder="e.g. Marrow GT-12, BTR Rapid Revision, CNS Strokes",
+        max_length=80,
+    )
+
+    def __init__(
+        self,
+        subject: str,
+        on_done: Callable[[discord.Interaction, str], Awaitable[None]],
+    ):
+        super().__init__(title=f"New Topic in {subject}"[:45])
+        self.on_done = on_done
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        clean = " ".join(self.topic_name.value.strip().split())
+        if not clean:
+            await _send_modal_error(interaction, "Topic name cannot be empty.")
+            return
+        await self.on_done(interaction, clean[:80])
+
+
+class QuickTaskModal(discord.ui.Modal, title="Add Study Task to /plan"):
+    task_title = discord.ui.TextInput(
+        label="Task / Chapter Name",
+        placeholder="e.g. Cell Injury & Necrosis, Anki Flashcards",
+        max_length=80,
+    )
+    duration = discord.ui.TextInput(
+        label="Estimated Time (optional, blank = untimed)",
+        placeholder="e.g. 1h 30m, 45m — leave blank for untimed",
+        required=False,
+        max_length=25,
+    )
+    reminder = discord.ui.TextInput(
+        label="Reminder Time (optional, blank = no ping)",
+        placeholder="e.g. 7:30 PM or +1h — blank = none",
+        required=False,
+        max_length=20,
+    )
+
+    def __init__(
+        self,
+        subject: str,
+        topic: str | None,
+        plan_date: str,
+        tz_name: str,
+        day_offset: int,
+        on_submit_payload: Callable[[discord.Interaction, dict[str, Any]], Awaitable[None]],
+    ):
+        super().__init__(title=f"Add Task ({subject[:25]})"[:45])
+        self.subject = subject
+        self.topic = topic
+        self.plan_date = plan_date
+        self.tz_name = tz_name
+        self.day_offset = day_offset
+        self.on_submit_payload = on_submit_payload
+        if topic:
+            self.task_title.default = topic[:80]
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        title = self.task_title.value.strip()
+        if not title:
+            await _send_modal_error(interaction, "Task title cannot be empty.")
+            return
+
+        dur_raw = self.duration.value.strip()
+        est_mins = 0
+        if dur_raw and dur_raw.lower() not in ("0", "0m", "none", "untimed"):
+            try:
+                est_mins = parse_duration_minutes(dur_raw)
+            except ValueError as exc:
+                await _send_modal_error(interaction, str(exc))
+                return
+
+        now_local, target_ref = _target_local_date(self.plan_date, self.tz_name, self.day_offset)
+        try:
+            rem_local = parse_reminder_datetime(self.reminder.value, now_local, target_ref)
+        except ValueError as exc:
+            await _send_modal_error(interaction, str(exc))
+            return
+
+        payload = {
+            "task_type": "custom",
+            "title": title[:80],
+            "subject": self.subject,
+            "topic": self.topic,
+            "estimated_study_mins": est_mins,
+            "total_mins": est_mins,
+            "user_reminder_at": rem_local.astimezone(ZoneInfo("UTC")).isoformat() if rem_local else None,
+        }
+        await self.on_submit_payload(interaction, payload)
+
+
+class VideoLectureModal(discord.ui.Modal, title="Add Video Lecture (Optional Speed/Notes)"):
+    topic_title = discord.ui.TextInput(
+        label="Lecture Title",
         placeholder="e.g. Pathology - Cell Injury & Necrosis",
         max_length=80,
     )
@@ -119,174 +207,310 @@ class VideoLectureModal(discord.ui.Modal, title="Add Video Lectures (+ Auto Note
         placeholder="e.g. 2h 30m, 150m, 1.5h, or 2:30",
         max_length=25,
     )
+    speed = discord.ui.TextInput(
+        label="Playback Speed (e.g. 1.0, 1.5, 1.7, 2.0)",
+        default="1.5",
+        required=False,
+        max_length=6,
+    )
+    notes_time = discord.ui.TextInput(
+        label="Extra Notes Time (0 = none, 30m, or 50%)",
+        default="0",
+        required=False,
+        max_length=15,
+    )
+    reminder = discord.ui.TextInput(
+        label="Reminder Time (optional, blank = no ping)",
+        placeholder="e.g. 7:30 PM or +1h — blank = none",
+        required=False,
+        max_length=20,
+    )
 
     def __init__(
         self,
-        bot: StudyBot,
-        plan_id: int,
-        user_id: int,
-        on_done: Callable[[discord.Interaction], Awaitable[None]],
+        subject: str,
+        topic: str | None,
+        plan_date: str,
+        tz_name: str,
+        day_offset: int,
+        default_speed: float,
+        default_notes_ratio: float,
+        on_submit_payload: Callable[[discord.Interaction, dict[str, Any]], Awaitable[None]],
     ):
-        super().__init__()
-        self.bot = bot
-        self.plan_id = plan_id
-        self.user_id = user_id
-        self.on_done = on_done
+        super().__init__(title=f"Add Video ({subject[:24]})"[:45])
+        self.subject = subject
+        self.topic = topic
+        self.plan_date = plan_date
+        self.tz_name = tz_name
+        self.day_offset = day_offset
+        self.on_submit_payload = on_submit_payload
+        if topic:
+            self.topic_title.default = topic[:80]
+        self.speed.default = f"{float(default_speed):g}"
+        self.notes_time.default = (
+            f"{int(round(float(default_notes_ratio) * 100))}%" if float(default_notes_ratio) > 0 else "0"
+        )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        title = self.topic_title.value.strip()
+        if not title:
+            await _send_modal_error(interaction, "Lecture title cannot be empty.")
+            return
+
         try:
             raw_mins = parse_duration_minutes(self.duration.value)
         except ValueError as exc:
             await _send_modal_error(interaction, str(exc))
             return
 
-        prefs = await self.bot.db.get_user_prefs(self.user_id)
-        speed = float(prefs.get("video_speed", 1.5))
-        notes_ratio = float(prefs.get("video_notes_ratio", 0.5))
-        watch_mins, notes_mins, total_mins = estimate_video_task(raw_mins, speed, notes_ratio)
-
-        title = self.topic.value.strip()
-        subject = title.split("-")[0].split(":")[0].strip()[:35] or title[:35]
-
-        await self.bot.db.add_plan_task(
-            plan_id=self.plan_id,
-            task_type="video",
-            title=title,
-            subject=subject,
-            raw_video_mins=raw_mins,
-            playback_speed=speed,
-            notes_ratio=notes_ratio,
-            estimated_study_mins=watch_mins,
-            estimated_notes_mins=notes_mins,
-            total_mins=total_mins,
-        )
-        await self.on_done(interaction)
-
-
-class QBankModal(discord.ui.Modal, title="Add QBank / MCQ Modules"):
-    topic = discord.ui.TextInput(
-        label="Subject / QBank Module",
-        placeholder="e.g. Pharmacology - CVS & ANS",
-        max_length=80,
-    )
-    modules = discord.ui.TextInput(
-        label="How many modules?",
-        placeholder="e.g. 2",
-        default="1",
-        max_length=3,
-    )
-    mcqs = discord.ui.TextInput(
-        label="Approx. total MCQs across these modules",
-        placeholder="e.g. 90",
-        max_length=4,
-    )
-
-    def __init__(
-        self,
-        bot: StudyBot,
-        plan_id: int,
-        user_id: int,
-        on_done: Callable[[discord.Interaction], Awaitable[None]],
-    ):
-        super().__init__()
-        self.bot = bot
-        self.plan_id = plan_id
-        self.user_id = user_id
-        self.on_done = on_done
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw_spd = self.speed.value.strip().rstrip("xX")
         try:
-            mod_count = int(self.modules.value.strip())
-            mcq_count = int(self.mcqs.value.strip())
-            if mod_count <= 0 or mcq_count <= 0 or mcq_count > 2000:
+            spd = float(raw_spd) if raw_spd else 1.5
+            if not (0.5 <= spd <= 3.0):
                 raise ValueError
         except ValueError:
-            await _send_modal_error(
-                interaction,
-                "Modules and total MCQs must be positive whole numbers (for example: `2` modules, `90` MCQs).",
-            )
+            await _send_modal_error(interaction, "Playback speed must be between `0.5` and `3.0` (e.g. `1.5`).")
             return
 
-        prefs = await self.bot.db.get_user_prefs(self.user_id)
-        pace = float(prefs.get("mcq_pace_mins", 1.0))
-        solve_mins, total_mins = estimate_qbank_task(mcq_count, pace, quick_review_mins=0)
-
-        title = self.topic.value.strip()
-        subject = title.split("-")[0].split(":")[0].strip()[:35] or title[:35]
-
-        await self.bot.db.add_plan_task(
-            plan_id=self.plan_id,
-            task_type="qbank",
-            title=title,
-            subject=subject,
-            module_count=mod_count,
-            mcq_count=mcq_count,
-            mcq_pace_mins=pace,
-            quick_review_mins=0,
-            estimated_study_mins=solve_mins,
-            estimated_notes_mins=0,
-            total_mins=total_mins,
-        )
-        await self.on_done(interaction)
-
-
-class CustomTaskModal(discord.ui.Modal, title="Add Revision / Grand Test / Custom Task"):
-    task_name = discord.ui.TextInput(
-        label="Task Name",
-        placeholder="e.g. Anki Flashcards, Grand Test, PSM Notes Revision",
-        max_length=80,
-    )
-    duration = discord.ui.TextInput(
-        label="Estimated Duration",
-        placeholder="e.g. 45m, 1h 30m, 3.5h",
-        max_length=25,
-    )
-
-    def __init__(
-        self,
-        bot: StudyBot,
-        plan_id: int,
-        on_done: Callable[[discord.Interaction], Awaitable[None]],
-    ):
-        super().__init__()
-        self.bot = bot
-        self.plan_id = plan_id
-        self.on_done = on_done
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
         try:
-            mins = parse_duration_minutes(self.duration.value)
+            notes_ratio, notes_mins = parse_optional_notes_input(self.notes_time.value, raw_mins)
         except ValueError as exc:
             await _send_modal_error(interaction, str(exc))
             return
 
-        title = self.task_name.value.strip()
-        subject = title.split("-")[0].split(":")[0].strip()[:35] or title[:35]
-        await self.bot.db.add_plan_task(
-            plan_id=self.plan_id,
-            task_type="custom",
-            title=title,
-            subject=subject,
-            estimated_study_mins=mins,
-            total_mins=mins,
+        now_local, target_ref = _target_local_date(self.plan_date, self.tz_name, self.day_offset)
+        try:
+            rem_local = parse_reminder_datetime(self.reminder.value, now_local, target_ref)
+        except ValueError as exc:
+            await _send_modal_error(interaction, str(exc))
+            return
+
+        watch_mins, notes_mins, total_mins = estimate_video_task(
+            raw_mins, playback_speed=spd, notes_ratio=notes_ratio, explicit_notes_mins=notes_mins
         )
-        await self.on_done(interaction)
+        payload = {
+            "task_type": "video",
+            "title": title[:80],
+            "subject": self.subject,
+            "topic": self.topic,
+            "raw_video_mins": raw_mins,
+            "playback_speed": spd,
+            "notes_ratio": notes_ratio,
+            "estimated_study_mins": watch_mins,
+            "estimated_notes_mins": notes_mins,
+            "total_mins": total_mins,
+            "user_reminder_at": rem_local.astimezone(ZoneInfo("UTC")).isoformat() if rem_local else None,
+        }
+        await self.on_submit_payload(interaction, payload)
 
 
-class McqScoreModal(discord.ui.Modal, title="Log Your MCQ Result (Optional)"):
+class QBankModal(discord.ui.Modal, title="Add QBank / MCQs (Optional Pace)"):
+    topic_title = discord.ui.TextInput(
+        label="QBank / Module Title",
+        placeholder="e.g. CVS & ANS QBank, Marrow GT-4",
+        max_length=80,
+    )
+    mcqs = discord.ui.TextInput(
+        label="Total MCQs",
+        placeholder="e.g. 90",
+        max_length=4,
+    )
+    pace = discord.ui.TextInput(
+        label="Solving Pace (mins/MCQ, or 'skip')",
+        placeholder="e.g. 1.0, 0.8, 1.2 — or 'skip' if untimed",
+        default="1.0",
+        required=False,
+        max_length=10,
+    )
+    fixed_or_review = discord.ui.TextInput(
+        label="Fixed Total Mins OR +Review (optional)",
+        placeholder="e.g. 60m (fixed time) or +15m (extra review)",
+        required=False,
+        max_length=20,
+    )
+    reminder = discord.ui.TextInput(
+        label="Reminder Time (optional, blank = no ping)",
+        placeholder="e.g. 7:30 PM or +1h — blank = none",
+        required=False,
+        max_length=20,
+    )
+
+    def __init__(
+        self,
+        subject: str,
+        topic: str | None,
+        plan_date: str,
+        tz_name: str,
+        day_offset: int,
+        default_pace: float,
+        on_submit_payload: Callable[[discord.Interaction, dict[str, Any]], Awaitable[None]],
+    ):
+        super().__init__(title=f"Add QBank ({subject[:24]})"[:45])
+        self.subject = subject
+        self.topic = topic
+        self.plan_date = plan_date
+        self.tz_name = tz_name
+        self.day_offset = day_offset
+        self.default_pace = float(default_pace)
+        self.on_submit_payload = on_submit_payload
+        if topic:
+            self.topic_title.default = topic[:80]
+        self.pace.default = f"{self.default_pace:g}"
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        title = self.topic_title.value.strip()
+        if not title:
+            await _send_modal_error(interaction, "Module / QBank title cannot be empty.")
+            return
+
+        try:
+            mcq_count = int(self.mcqs.value.strip())
+            if not (1 <= mcq_count <= 2000):
+                raise ValueError
+        except ValueError:
+            await _send_modal_error(interaction, "Total MCQs must be a whole number from `1` to `2000`.")
+            return
+
+        raw_extra = self.fixed_or_review.value.strip()
+        override_mins: int | None = None
+        review_mins = 0
+        if raw_extra:
+            if raw_extra.startswith("+"):
+                try:
+                    review_mins = parse_duration_minutes(raw_extra[1:].strip())
+                except ValueError as exc:
+                    await _send_modal_error(interaction, f"Review time: {exc}")
+                    return
+            else:
+                try:
+                    override_mins = parse_duration_minutes(raw_extra)
+                except ValueError as exc:
+                    await _send_modal_error(interaction, f"Fixed duration: {exc}")
+                    return
+
+        raw_pace = self.pace.value.strip().lower()
+        if override_mins is not None:
+            solve_mins = override_mins
+            total_mins = override_mins
+            pace_val = round(override_mins / mcq_count, 2)
+        elif not raw_pace or raw_pace in ("skip", "none", "off", "0", "untimed"):
+            solve_mins = 0
+            total_mins = review_mins
+            pace_val = self.default_pace
+        else:
+            try:
+                pace_val = float(raw_pace.rstrip("m"))
+                if not (0.2 <= pace_val <= 10.0):
+                    raise ValueError
+            except ValueError:
+                await _send_modal_error(
+                    interaction,
+                    "Pace must be minutes per MCQ between `0.2` and `10.0` (e.g. `1.0`), or `skip`.",
+                )
+                return
+            solve_mins, total_mins = estimate_qbank_task(mcq_count, pace_val, quick_review_mins=review_mins)
+
+        now_local, target_ref = _target_local_date(self.plan_date, self.tz_name, self.day_offset)
+        try:
+            rem_local = parse_reminder_datetime(self.reminder.value, now_local, target_ref)
+        except ValueError as exc:
+            await _send_modal_error(interaction, str(exc))
+            return
+
+        payload = {
+            "task_type": "qbank",
+            "title": title[:80],
+            "subject": self.subject,
+            "topic": self.topic,
+            "module_count": 1,
+            "mcq_count": mcq_count,
+            "mcq_pace_mins": pace_val,
+            "quick_review_mins": review_mins,
+            "estimated_study_mins": solve_mins,
+            "total_mins": total_mins,
+            "user_reminder_at": rem_local.astimezone(ZoneInfo("UTC")).isoformat() if rem_local else None,
+        }
+        await self.on_submit_payload(interaction, payload)
+
+
+class EditTaskModal(discord.ui.Modal, title="Edit Task Details"):
+    title_input = discord.ui.TextInput(label="Task Title", max_length=80)
+    duration_input = discord.ui.TextInput(
+        label="Estimated Total Time (0 = untimed)",
+        placeholder="e.g. 1h 30m, 45m, or 0 for untimed",
+        required=False,
+        max_length=25,
+    )
+    reminder_input = discord.ui.TextInput(
+        label="Reminder Time (e.g. 7:30 PM, or 'off')",
+        placeholder="e.g. 7:30 PM, +30m, or 'off' to clear",
+        required=False,
+        max_length=20,
+    )
+
+    def __init__(
+        self,
+        task: dict[str, Any],
+        plan_date: str,
+        tz_name: str,
+        day_offset: int,
+        on_submit_edit: Callable[[discord.Interaction, str, int, str | None], Awaitable[None]],
+    ):
+        super().__init__()
+        self.plan_date = plan_date
+        self.tz_name = tz_name
+        self.day_offset = day_offset
+        self.on_submit_edit = on_submit_edit
+
+        self.title_input.default = str(task["title"])[:80]
+        tot = int(task.get("total_mins") or 0)
+        self.duration_input.default = f"{tot}m" if tot > 0 else "0"
+        if task.get("user_reminder_at"):
+            dt_utc = parse_iso_utc(task["user_reminder_at"])
+            if dt_utc is not None:
+                dt_loc = dt_utc.astimezone(ZoneInfo(tz_name))
+                self.reminder_input.default = dt_loc.strftime("%I:%M %p").lstrip("0")
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        new_title = self.title_input.value.strip()
+        if not new_title:
+            await _send_modal_error(interaction, "Task title cannot be empty.")
+            return
+
+        dur_raw = self.duration_input.value.strip()
+        new_total_mins = 0
+        if dur_raw and dur_raw.lower() not in ("0", "0m", "none", "untimed"):
+            try:
+                new_total_mins = parse_duration_minutes(dur_raw)
+            except ValueError as exc:
+                await _send_modal_error(interaction, str(exc))
+                return
+
+        now_local, target_ref = _target_local_date(self.plan_date, self.tz_name, self.day_offset)
+        try:
+            rem_local = parse_reminder_datetime(self.reminder_input.value, now_local, target_ref)
+        except ValueError as exc:
+            await _send_modal_error(interaction, str(exc))
+            return
+
+        rem_iso = rem_local.astimezone(ZoneInfo("UTC")).isoformat() if rem_local else None
+        await self.on_submit_edit(interaction, new_title[:80], new_total_mins, rem_iso)
+
+
+class McqScoreModal(discord.ui.Modal, title="Log Your MCQ Result"):
     attempted = discord.ui.TextInput(
-        label="Questions Attempted",
+        label="Questions Solved",
         placeholder="e.g. 90",
         max_length=4,
     )
     score = discord.ui.TextInput(
-        label="Correct Answers OR Percentage",
+        label="Correct Answers OR % (or e.g. 68/90)",
         placeholder="e.g. 68  or  75.5%  or  68/90",
         max_length=15,
     )
     notes = discord.ui.TextInput(
-        label="Weak Topic / Note (Optional)",
-        placeholder="e.g. Revise antiarrhythmics & heart failure drugs",
+        label="Topic / Weak-Area Note (Optional)",
+        placeholder="e.g. Marrow GT-4, Revise antiarrhythmics",
         required=False,
         max_length=120,
     )
@@ -295,15 +519,23 @@ class McqScoreModal(discord.ui.Modal, title="Log Your MCQ Result (Optional)"):
         self,
         bot: StudyBot,
         guild_id: int,
-        task: dict[str, Any],
-        on_logged: Callable[[discord.Interaction, dict[str, Any]], Awaitable[None]],
+        subject: str | None = None,
+        topic: str | None = None,
+        task: dict[str, Any] | None = None,
+        prefill_mcqs: int | None = None,
+        on_logged: Callable[[discord.Interaction, dict[str, Any]], Awaitable[None]] | None = None,
     ):
-        super().__init__()
+        title_subj = (subject or (task.get("subject") if task else None) or "MCQ")[:24]
+        super().__init__(title=f"Log MCQs — {title_subj}"[:45])
         self.bot = bot
         self.guild_id = guild_id
+        self.subject = subject
+        self.topic = topic
         self.task = task
         self.on_logged = on_logged
-        if int(task.get("mcq_count", 0)) > 0:
+        if prefill_mcqs and prefill_mcqs > 0:
+            self.attempted.default = str(int(prefill_mcqs))
+        elif task and int(task.get("mcq_count", 0)) > 0:
             self.attempted.default = str(int(task["mcq_count"]))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
@@ -317,132 +549,29 @@ class McqScoreModal(discord.ui.Modal, title="Log Your MCQ Result (Optional)"):
         gs = await self.bot.db.get_guild_settings(self.guild_id)
         study_date = get_study_date_str(tz_name=gs["timezone"], reset_hour=int(gs["day_reset_hour"]))
         note_val = self.notes.value.strip() or None
-        subject = (self.task.get("subject") or self.task.get("title") or "QBank")[:40]
-        mod_count = max(1, int(self.task.get("module_count") or 1))
+
+        raw_subj = self.subject or (self.task.get("subject") if self.task else None) or "General / Mixed"
+        canon_subj = normalize_subject(raw_subj) or raw_subj[:80]
+        eff_topic = self.topic if self.topic is not None else (self.task.get("topic") if self.task else None)
+        plan_task_id = int(self.task["id"]) if self.task else None
+        mod_count = max(1, int(self.task.get("module_count") or 1)) if self.task else 1
 
         res = await self.bot.db.insert_mcq_result(
             guild_id=self.guild_id,
             user_id=interaction.user.id,
-            plan_task_id=int(self.task["id"]),
+            plan_task_id=plan_task_id,
             study_date=study_date,
-            subject=subject,
+            subject=canon_subj,
+            topic=eff_topic,
             module_count=mod_count,
             total_questions=total_q,
             correct_answers=correct_q,
             accuracy_pct=pct,
             notes=note_val,
         )
-        await self.on_logged(interaction, res)
-
-
-class StartTimeModal(discord.ui.Modal, title="When Will You Start Studying?"):
-    start_time = discord.ui.TextInput(
-        label="Start time (or type 'now')",
-        placeholder="e.g. 6:30 AM, 9:00 AM, 14:30, or now",
-        default="now",
-        max_length=20,
-    )
-
-    def __init__(
-        self,
-        bot: StudyBot,
-        guild_id: int,
-        study_date: str,
-        on_done: Callable[[discord.Interaction, str], Awaitable[None]],
-    ):
-        super().__init__()
-        self.bot = bot
-        self.guild_id = guild_id
-        self.study_date = study_date
-        self.on_done = on_done
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        raw = self.start_time.value.strip().lower()
-        gs = await self.bot.db.get_guild_settings(self.guild_id)
-        tz = ZoneInfo(gs["timezone"])
-        now_local = utc_now().astimezone(tz)
-
-        if raw == "now":
-            # Round up cleanly to nearest 5 minutes
-            rem = (5 - (now_local.minute % 5)) % 5
-            rounded = (now_local + timedelta(minutes=rem)).replace(second=0, microsecond=0)
-            hhmm = f"{rounded.hour:02d}:{rounded.minute:02d}"
-            start_dt_utc = rounded.astimezone(ZoneInfo("UTC"))
-        else:
-            try:
-                parsed_t = parse_clock_time(raw)
-            except ValueError as exc:
-                await _send_modal_error(interaction, str(exc))
-                return
-            hhmm = f"{parsed_t.hour:02d}:{parsed_t.minute:02d}"
-            target_local = now_local.replace(hour=parsed_t.hour, minute=parsed_t.minute, second=0, microsecond=0)
-            # If user is planning before midnight for tomorrow or entered early AM while after midnight
-            if target_local < now_local - timedelta(hours=12):
-                target_local += timedelta(days=1)
-            start_dt_utc = target_local.astimezone(ZoneInfo("UTC"))
-
-        await self.bot.db.try_create_checkin(self.guild_id, interaction.user.id, self.study_date)
-        await self.bot.db.update_checkin(
-            self.guild_id,
-            interaction.user.id,
-            self.study_date,
-            planned_start_at=start_dt_utc.isoformat(),
-            start_reminder_sent=0,
-        )
-        plan = await self.bot.db.get_daily_plan(self.guild_id, interaction.user.id, self.study_date)
-        if plan is not None:
-            await self.bot.db.update_daily_plan(plan["id"], start_time=hhmm)
-
-        await self.on_done(interaction, hhmm)
-
-
-class RoutineSettingsModal(discord.ui.Modal, title="My Routine & Daily Goal"):
-    wake_time = discord.ui.TextInput(
-        label="Usual Wake-Up Time (advisory)",
-        placeholder="e.g. 6:00 AM",
-        default="6:00 AM",
-        max_length=15,
-    )
-    sleep_hours = discord.ui.TextInput(
-        label="Target Sleep Hours",
-        placeholder="e.g. 8",
-        default="8",
-        max_length=4,
-    )
-    daily_goal = discord.ui.TextInput(
-        label="Daily Focus Goal (Hours)",
-        placeholder="e.g. 10",
-        default="10",
-        max_length=5,
-    )
-
-    def __init__(
-        self,
-        bot: StudyBot,
-        on_done: Callable[[discord.Interaction], Awaitable[None]],
-    ):
-        super().__init__()
-        self.bot = bot
-        self.on_done = on_done
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        try:
-            wt = parse_clock_time(self.wake_time.value)
-            sleep_h = float(self.sleep_hours.value.strip())
-            goal_h = float(self.daily_goal.value.strip())
-            if not (4.0 <= sleep_h <= 12.0 and 1.0 <= goal_h <= 18.0):
-                raise ValueError("Sleep must be `4–12` hours and Daily Goal must be `1–18` hours.")
-        except ValueError as exc:
-            await _send_modal_error(interaction, str(exc))
-            return
-
-        await self.bot.db.update_user_prefs(
-            interaction.user.id,
-            wake_time=f"{wt.hour:02d}:{wt.minute:02d}",
-            target_sleep_mins=int(round(sleep_h * 60)),
-            daily_goal_mins=int(round(goal_h * 60)),
-        )
-        await self.on_done(interaction)
+        await self.bot.db.update_user_prefs(interaction.user.id, last_subject=canon_subj, last_topic=eff_topic)
+        if self.on_logged is not None:
+            await self.on_logged(interaction, res)
 
 
 class DailyGoalModal(discord.ui.Modal, title="Set Daily Focus Goal"):
@@ -479,7 +608,7 @@ class PomodoroRoutineModal(discord.ui.Modal, title="Pomodoro & Short/Long Breaks
     )
     short_break_mins = discord.ui.TextInput(
         label="Short Break After Each Focus (minutes)",
-        placeholder="e.g. 10 (water, stretch, rest eyes)",
+        placeholder="e.g. 10",
         default="10",
         max_length=2,
     )
@@ -491,7 +620,7 @@ class PomodoroRoutineModal(discord.ui.Modal, title="Pomodoro & Short/Long Breaks
     )
     long_break_mins = discord.ui.TextInput(
         label="Long Break Duration (minutes)",
-        placeholder="e.g. 30 (proper rest & recharge)",
+        placeholder="e.g. 30",
         default="30",
         max_length=3,
     )
@@ -533,7 +662,7 @@ class PomodoroRoutineModal(discord.ui.Modal, title="Pomodoro & Short/Long Breaks
         if every_n > 0 and long_brk < short_brk:
             await _send_modal_error(
                 interaction,
-                "Long break duration should be at least as long as your short break (or set interval to `0` to turn off long breaks).",
+                "Long break duration should be at least as long as your short break (or set interval to `0`).",
             )
             return
 
@@ -547,61 +676,60 @@ class PomodoroRoutineModal(discord.ui.Modal, title="Pomodoro & Short/Long Breaks
         await self.on_done(interaction)
 
 
-class MealEditModal(discord.ui.Modal, title="Customize Meal Time & Duration"):
-    time_input = discord.ui.TextInput(
-        label="Meal Time (e.g. 1:30 PM, or 'skip')",
-        placeholder="e.g. 1:30 PM, 9:00 PM, or skip",
-        default="1:30 PM",
-        max_length=20,
+class VideoMcqDefaultsModal(discord.ui.Modal, title="Default Video & MCQ Helpers"):
+    video_speed = discord.ui.TextInput(
+        label="Default Video Playback Speed",
+        placeholder="e.g. 1.0, 1.5, 1.7, 2.0",
+        default="1.5",
+        max_length=6,
     )
-    duration_input = discord.ui.TextInput(
-        label="Duration in minutes (0 to skip)",
-        placeholder="e.g. 30 or 45",
-        default="35",
-        max_length=3,
+    notes_pct = discord.ui.TextInput(
+        label="Default Extra Notes % (0 = none)",
+        placeholder="e.g. 0, 25, 50, or 75",
+        default="0",
+        max_length=5,
+    )
+    mcq_pace = discord.ui.TextInput(
+        label="Default MCQ Pace (mins per MCQ)",
+        placeholder="e.g. 0.8, 1.0, or 1.2",
+        default="1.0",
+        max_length=5,
     )
 
     def __init__(
         self,
-        meal: dict[str, Any],
-        on_done: Callable[[discord.Interaction, str, str, int], Awaitable[None]],
+        bot: StudyBot,
+        on_done: Callable[[discord.Interaction], Awaitable[None]],
     ):
-        super().__init__(title=f"Edit {meal['label']}"[:45])
-        self.meal = meal
+        super().__init__()
+        self.bot = bot
         self.on_done = on_done
-        self.time_input.default = format_hhmm_12h(meal["time_hhmm"])
-        self.duration_input.default = str(int(meal["duration_mins"]))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        raw_t = self.time_input.value.strip().lower()
-        raw_d = self.duration_input.value.strip().lower()
-
-        if raw_t in ("skip", "none", "off", "no"):
-            await self.on_done(interaction, "skipped", self.meal["time_hhmm"], int(self.meal["duration_mins"]))
-            return
-        if raw_t in ("had", "done", "already", "already had"):
-            await self.on_done(interaction, "already_had", self.meal["time_hhmm"], int(self.meal["duration_mins"]))
-            return
-
         try:
-            parsed_t = parse_clock_time(raw_t)
+            spd = float(self.video_speed.value.strip().rstrip("xX"))
+            if not (0.5 <= spd <= 3.0):
+                raise ValueError("Video speed must be between `0.5` and `3.0`.")
+
+            raw_n = self.notes_pct.value.strip().rstrip("%")
+            n_pct = float(raw_n) if raw_n else 0.0
+            if not (0.0 <= n_pct <= 200.0):
+                raise ValueError("Notes % must be between `0` and `200`.")
+
+            pace = float(self.mcq_pace.value.strip().rstrip("m"))
+            if not (0.2 <= pace <= 10.0):
+                raise ValueError("MCQ pace must be between `0.2` and `10.0` mins/MCQ.")
         except ValueError as exc:
             await _send_modal_error(interaction, str(exc))
             return
 
-        try:
-            dur = int(raw_d)
-            if not (0 <= dur <= 180):
-                raise ValueError
-        except ValueError:
-            await _send_modal_error(interaction, "Duration must be between `0` and `180` minutes (`0` skips this meal).")
-            return
-
-        hhmm = f"{parsed_t.hour:02d}:{parsed_t.minute:02d}"
-        if dur == 0:
-            await self.on_done(interaction, "skipped", hhmm, int(self.meal["duration_mins"]))
-            return
-        await self.on_done(interaction, "scheduled", hhmm, dur)
+        await self.bot.db.update_user_prefs(
+            interaction.user.id,
+            video_speed=spd,
+            video_notes_ratio=round(n_pct / 100.0, 3),
+            mcq_pace_mins=pace,
+        )
+        await self.on_done(interaction)
 
 
 class CustomAllocateMinsModal(discord.ui.Modal, title="Allocate Custom Free Study Minutes"):
@@ -635,5 +763,3 @@ class CustomAllocateMinsModal(discord.ui.Modal, title="Allocate Custom Free Stud
             )
             return
         await self.on_done(interaction, mins)
-
-

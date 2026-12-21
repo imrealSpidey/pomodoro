@@ -48,31 +48,35 @@ class HubButton(
         if self.action == "plan":
             from ui.planner_view import open_planner_for_user
             await open_planner_for_user(bot, interaction)
+        elif self.action == "mcq":
+            from ui.planner_view import open_mcq_quick_log
+            await open_mcq_quick_log(bot, interaction)
         elif self.action == "report":
             from ui.profile_view import ProfileReportView, build_profile_report_embed
-            embed, _ = await build_profile_report_embed(bot, interaction.guild, interaction.user, interaction.user)
-            view = ProfileReportView(bot, interaction.guild, interaction.user, interaction.user)
+            embed, _ = await build_profile_report_embed(bot, interaction.guild, interaction.user, interaction.user, tab="today")
+            view = ProfileReportView(bot, interaction.guild, interaction.user, interaction.user, initial_tab="today")
             await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
         elif self.action == "leaderboard":
             from ui.leaderboard_view import LeaderboardView, build_leaderboard_embed
-            embed, total_pages = await build_leaderboard_embed(bot, interaction.guild, interaction.user, category="today")
-            view = LeaderboardView(bot, interaction.guild, interaction.user, category="today")
+            embed, total_pages = await build_leaderboard_embed(bot, interaction.guild, interaction.user, category="focus", period="today")
+            view = LeaderboardView(bot, interaction.guild, interaction.user, category="focus", period="today")
             view.total_pages = total_pages
             view._sync_styles()
             await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
         elif self.action == "stats":
-            from ui.stats_embed import StatsView, build_stats_embed
-            embed = await build_stats_embed(bot, interaction.guild.id, interaction.user)
-            view = StatsView(bot, interaction.guild.id, interaction.user)
+            # Backward-compatible hub:stats button routes directly to Tab 2 of merged /profile
+            from ui.profile_view import ProfileReportView, build_profile_report_embed
+            embed, _ = await build_profile_report_embed(bot, interaction.guild, interaction.user, interaction.user, tab="stats")
+            view = ProfileReportView(bot, interaction.guild, interaction.user, interaction.user, initial_tab="stats")
             await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
 def build_pinned_hub_view() -> discord.ui.View:
     view = discord.ui.View(timeout=None)
-    view.add_item(HubButton("plan", label="🗓️ Plan My Day & To-Do", style=discord.ButtonStyle.success, row=0))
-    view.add_item(HubButton("report", label="👤 My Study Report", style=discord.ButtonStyle.primary, row=0))
+    view.add_item(HubButton("plan", label="📋 My /plan", style=discord.ButtonStyle.success, row=0))
+    view.add_item(HubButton("mcq", label="📝 Log MCQs", style=discord.ButtonStyle.primary, row=0))
     view.add_item(HubButton("leaderboard", label="🏆 Leaderboards", style=discord.ButtonStyle.primary, row=0))
-    view.add_item(HubButton("stats", label="📊 My Stats & Goal", style=discord.ButtonStyle.secondary, row=0))
+    view.add_item(HubButton("report", label="👤 Profile & Stats", style=discord.ButtonStyle.secondary, row=0))
     return view
 
 
@@ -81,11 +85,11 @@ def build_pinned_hub_embed(guild_name: str) -> discord.Embed:
         title=f"📚 {guild_name} — Student Study Hub",
         description=(
             "Welcome! No Discord commands needed — just tap any button below:\n\n"
-            "• **🗓️ Plan My Day & To-Do:** Build today's timetable (Video + Notes, QBank, Revision) and check off tasks.\n"
-            "• **👤 My Study Report:** View or share your today's progress, to-do list, and MCQ scores.\n"
-            "• **🏆 Leaderboards:** Compare Today, Weekly, Total Focused hours & MCQ Accuracy.\n"
-            "• **📊 My Stats & Goal:** Track your daily target and 7-day subject hours.\n\n"
-            "**Studying Together:** Join a public **Study Hall VC**, or join **➕ Create Study Room** to make your own custom-timer room for friends!"
+            "• **📋 My /plan:** Manage Today's & Tomorrow's manual checklist, link tasks in Study Halls, and allot Free Study.\n"
+            "• **📝 Log MCQs:** Quickly record how many MCQs you solved & your score per subject/topic.\n"
+            "• **🏆 Leaderboards:** Compete by **Focused Hours**, **MCQs Solved**, or **Accuracy %** per subject & topic.\n"
+            "• **👤 Profile & Stats:** View or share Today's report, 7-day trend, subject/topic breakdown, and daily goal.\n\n"
+            "**Studying Together:** Join a **Study Hall VC**, or join **➕ Create Study Room** for your own room with friends!"
         ),
         colour=discord.Colour.blurple(),
     )
@@ -267,7 +271,8 @@ async def build_setup_embed(bot: StudyBot, guild: discord.Guild) -> discord.Embe
         title=f"⚙️ Study Bot Setup — {guild.name}",
         description=(
             "Use **⚡ Quick Auto-Setup** to create/link a clean minimal channel layout in one click, "
-            "or use **📚 Public Study VCs** and the dropdowns below to select **existing** channels."
+            "or use **📚 Public Study VCs** and the dropdowns below to select **existing** channels.\n"
+            "💡 Run `/readme` inside your guide/rules channel anytime to post a student User Manual & FAQ embed."
         ),
         colour=discord.Colour.blurple(),
     )

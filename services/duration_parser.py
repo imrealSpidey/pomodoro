@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import time
-
+from datetime import datetime, time, timedelta
 
 _DURATION_TOKEN_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b",
@@ -45,7 +44,6 @@ def parse_duration_minutes(raw: str) -> int:
     # Tokenized e.g. "2h 30m", "1.5h", "45 mins"
     matches = list(_DURATION_TOKEN_RE.finditer(text))
     if matches:
-        # Ensure the string didn't contain arbitrary garbage outside matched tokens/spaces
         remainder = _DURATION_TOKEN_RE.sub("", text).replace(",", "").strip()
         if remainder:
             raise ValueError(
@@ -104,6 +102,63 @@ def parse_clock_time(raw: str) -> time:
     return time(hour=hour, minute=minute)
 
 
+def parse_reminder_datetime(
+    raw: str,
+    now_local: datetime,
+    target_date_local: datetime | None = None,
+) -> datetime | None:
+    """
+    Parse an optional task reminder input ('7:30 PM', '19:30', '+30m', 'in 1h')
+    into a timezone-aware local datetime. Returns None if blank or 'none'/'off'.
+    """
+    text = raw.strip().lower()
+    if not text or text in ("none", "no", "off", "clear", "0"):
+        return None
+
+    if text.startswith("+") or text.startswith("in "):
+        dur_str = text[1:].strip() if text.startswith("+") else text[3:].strip()
+        mins = parse_duration_minutes(dur_str)
+        base = now_local
+        return base + timedelta(minutes=mins)
+
+    parsed_t = parse_clock_time(text)
+    ref_day = target_date_local or now_local
+    candidate = ref_day.replace(hour=parsed_t.hour, minute=parsed_t.minute, second=0, microsecond=0)
+    if target_date_local is None and candidate <= now_local - timedelta(minutes=5):
+        # If clock time already passed today (e.g. it's 10 PM and they typed 12:30 AM), assume next calendar day
+        if candidate + timedelta(days=1) - now_local <= timedelta(hours=18):
+            candidate += timedelta(days=1)
+    return candidate
+
+
+def parse_optional_notes_input(raw: str, raw_video_mins: int) -> tuple[float, int]:
+    """
+    Parse optional video notes reading input:
+      - blank / '0' / '0m' / '0%' / 'none' -> (0.0, 0)
+      - '50%' -> (0.5, round(raw_video_mins * 0.5))
+      - '30m' / '45' / '1h' -> (ratio, exact_mins)
+    """
+    text = raw.strip().lower()
+    if not text or text in ("0", "0m", "0%", "none", "no", "off"):
+        return 0.0, 0
+
+    if text.endswith("%"):
+        num_str = text[:-1].strip()
+        try:
+            pct = float(num_str)
+        except ValueError as exc:
+            raise ValueError("Percentage for notes should look like `25%`, `50%`, or `0`.") from exc
+        if pct < 0.0 or pct > 300.0:
+            raise ValueError("Notes percentage must be between `0%` and `300%`.")
+        ratio = round(pct / 100.0, 3)
+        mins = int(round(max(1, raw_video_mins) * ratio))
+        return ratio, mins
+
+    mins = parse_duration_minutes(text)
+    ratio = round(mins / max(1, raw_video_mins), 3)
+    return ratio, mins
+
+
 def parse_mcq_score(raw_score: str, attempted: int) -> tuple[int, int, float]:
     """
     Parse an MCQ result input ('68', '75%', '75.5 %', or '68/90').
@@ -116,7 +171,6 @@ def parse_mcq_score(raw_score: str, attempted: int) -> tuple[int, int, float]:
     if not text:
         raise ValueError("Please enter your score (e.g., `68`, `75%`, or `68/90`).")
 
-    # Format: "68/90"
     if "/" in text:
         m = re.fullmatch(r"(\d+)\s*/\s*(\d+)", text)
         if not m:
@@ -129,7 +183,6 @@ def parse_mcq_score(raw_score: str, attempted: int) -> tuple[int, int, float]:
             raise ValueError(f"Correct answers ({correct}) cannot exceed total questions ({total}).")
         return total, correct, round((correct / total) * 100.0, 1)
 
-    # Format: "75%" or "75.5%"
     if text.endswith("%"):
         num_str = text[:-1].strip()
         try:
@@ -142,7 +195,6 @@ def parse_mcq_score(raw_score: str, attempted: int) -> tuple[int, int, float]:
         correct = max(0, min(attempted, correct))
         return attempted, correct, round(pct, 1)
 
-    # Plain integer count of correct answers
     if re.fullmatch(r"\d+", text):
         correct = int(text)
         if correct < 0 or correct > attempted:

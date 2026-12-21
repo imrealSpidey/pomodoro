@@ -19,10 +19,10 @@ from ui.checkin_view import (
     CheckInButton,
     StartLateButton,
     TaskLateButton,
+    TaskReminderButton,
     build_checkin_greeting_view,
     build_night_nudge_view,
-    build_start_late_view,
-    build_task_late_view,
+    build_task_reminder_view,
 )
 from ui.setup_view import HubButton
 from ui.timer_view import (
@@ -78,8 +78,7 @@ class StudyBot(commands.Bot):
         self.personal.free_summary_view_factory = build_free_summary_view
         self.checkin.checkin_view_factory = build_checkin_greeting_view
         self.checkin.night_nudge_view_factory = build_night_nudge_view
-        self.checkin.start_late_view_factory = build_start_late_view
-        self.checkin.task_late_view_factory = build_task_late_view
+        self.checkin.task_reminder_view_factory = build_task_reminder_view
 
         self._ready_synced = False
 
@@ -96,6 +95,7 @@ class StudyBot(commands.Bot):
             PomoButton,
             PersonalButton,
             CheckInButton,
+            TaskReminderButton,
             StartLateButton,
             TaskLateButton,
             HubButton,

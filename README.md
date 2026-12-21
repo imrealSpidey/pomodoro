@@ -1,30 +1,34 @@
-# FMG Study Pomodoro & Daily Planner Bot
+# FMG Study Pomodoro & Daily Planner Bot (`experimental`)
 
-A clean, distraction-free Discord bot built specifically for **FMG / medical exam preparation** (9–12 hours/day study routines) on minimal-channel servers where students may be brand new to Discord.
+A clean, distraction-free Discord bot built specifically for **FMG / NEET-PG exam preparation** on minimal-channel servers where students may be brand new to Discord.
 
-No coins, shops, badges, XP levels, or external PostgreSQL setup — just **shared voice-channel Pomodoro timers**, **Join-to-Create personal study rooms**, **Daily/Weekly/Total Focus Leaderboards**, and an **FMG Smart Daily Schedule & To-Do Planner**.
+No coins, shops, badges, XP levels, or rigid hourly bot timetables — just **shared & individual voice-channel Pomodoro timers**, **Join-to-Create personal study rooms**, a **human-first `/plan` Daily Task Checklist with 12:00 AM Sleep Guardrails**, **Quick `/mcq` Logging**, and **Per-Subject / Per-Topic Leaderboards**.
 
 ---
 
 ## Features at a Glance
 
 - **Public + Join-to-Create Personal Study VCs**
-  - Keep 1–2 public Pomodoro rooms (e.g., `Study Hall 50/10`) plus a `➕ Create Study Room` hub.
+  - Keep 1–2 public Pomodoro rooms (e.g., `Study Hall 50/10`) with **Individual** or **Synced Pod** timers, plus a `➕ Create Study Room` hub.
   - Joining the hub creates a personal VC with **1-click Friend Invites**, **Lock / Open Toggle**, and **Custom Focus/Break Timers**, and deletes itself cleanly when empty.
+  - Live VC hours can be linked directly to a `/plan` task or saved as Free Study and allocated later via **♻️ Allot Free Time**.
   - **Optional Camera-Only Enforcement:** Admins can mark selected public rooms as **📹 Cam-Only** in `/setup` (with configurable grace period & optional exempt role), and personal room hosts can toggle **📹 Cam: ON/OFF** for accountability sessions.
   - Built-in **48 kHz voice chimes** (works without FFmpeg) and rate-limit-safe channel status names.
-- **Focused Hours & MCQ Leaderboards (`/leaderboard`)**
-  - Separate tabs for **📅 Today Focused**, **📆 Weekly Focused**, **🏆 Total Focused**, and **🎯 MCQ Accuracy**.
+- **Per-Subject & Per-Topic Leaderboards (`/leaderboard`)**
+  - Switch between **⏱️ Focused Hours**, **📝 MCQs Solved**, and **🎯 MCQ Accuracy %** (`≥ 10` MCQs) across **Today**, **This Week**, and **All-Time**.
+  - Filter across **Overall**, any of the **19 MBBS/FMGE Subjects + `General / Mixed`**, or any **Syllabus / Custom Topic**.
   - Tracks strictly **Focus** time (breaks and idle time don't inflate focus stats).
-- **Flexible Wake-Up Check-In & Running-Late Reminders**
-  - Greets each student **once per day** on their first server activity after `4:00 AM` (configurable), asking for today's goals and planned start time.
-  - Gentle reminders when someone is running late for their planned start time or scheduled task block (never interrupts if already studying in VC).
-- **FMG Daily Agenda Planner & To-Do List (`/plan`)**
-  - **Video Lectures:** Supports `0.75x`, `1.0x`, `1.25x`, `1.5x`, `1.7x`, and `2.0x` playback speeds and automatically adds **Notes Reading Time** (`0%`, `+25%`, `+50%`, `+75%` of raw lecture duration).
-  - **QBank / MCQs:** Estimates **solving time** (without bloated auto-review), and prompts optionally to **log your MCQ score & percentage** upon completion.
-  - **Meal & Sleep Guidance:** Weaves in meal/stretch breaks and offers **encouraging, non-forceful** tips toward an early-wake ~8h sleep routine, plus a 1-click **🔄 Rebalance Now** button if waking up late.
-- **Shareable Study Reports (`/profile`)**
-  - Shows Today/Week/Total focused hours, daily goal bar, today's To-Do checklist, and MCQ accuracy — with a 1-click **📤 Share Report in Chat** button (and a **🔒 Private Mode** toggle).
+- **Daily Greeting, 12:00 AM Sleep Guardrail & Opt-In Reminders**
+  - Greets each student **once per day** on their first message or VC join after `4:00 AM` (configurable).
+  - Sends a respectful **12:00 AM Sleep Nudge** to anyone active or studying in a VC past midnight (including silent VC members), with a 1-click **📆 Move Tasks to Tomorrow** button to protect an early-morning exam sleep cycle.
+  - **Opt-In Task Reminders Only:** No unsolicited hourly nag pings — the bot only sends a private DM reminder if you both enable task reminders and choose a reminder time on a specific task.
+- **Human-First Daily Task Checklist (`/plan`) & Quick MCQ Log (`/mcq`)**
+  - **Manual Checklist (Today & Tomorrow):** Add timed or untimed tasks without rigid bot scheduling. Whenever Today's remaining timed workload + Pomodoro breaks projects past **12:00 AM**, `/plan` warns before adding and lets you move it to Tomorrow.
+  - **Video Lectures:** Optional playback speed helper (`0.75x–2.0x`) and optional Notes Reading Time (`0m` by default unless configured).
+  - **QBank / MCQs:** Select solving pace (Slow / Standard / Fast / Custom) or fixed duration, and log solved counts + accuracy from `/mcq`, `/plan`, or `#study-hub`.
+  - **20 Standardized Subjects + Topics:** Includes 19 MBBS/FMGE subjects + `General / Mixed`, comprehensive NEET-PG/FMGE syllabus topics, and server-shared custom topics.
+- **Unified Study Profile (`/profile`)**
+  - Two-tab view (**📋 Today's Progress** and **📊 Stats & Breakdown**) combining daily goals, checklist progress, weekly/all-time hours, per-subject/topic breakdown, and MCQ accuracy — with **📤 Share Report** and **🔒 Privacy**.
 
 ---
 
@@ -69,6 +73,7 @@ notepad .env
 Once the bot shows **Online** in your server:
 1. Run `/setup` in any text channel.
 2. Click **⚡ Quick Auto-Setup (Recommended)** — the bot automatically creates a clean minimal layout (`Study Hall` 50/10 VC, `➕ Create Study Room`, `#daily-checkin`, `#study-hub`) and pins starter buttons so students never need to type slash commands!
+3. *(Optional)* Run `/readme` in a read-only welcome/guide channel to post a student-friendly **User Manual & FAQ** embed.
 
 ---
 

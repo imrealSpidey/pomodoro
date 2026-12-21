@@ -10,8 +10,10 @@ import discord
 
 from db.database import Database, parse_iso_utc, utc_now
 from services.card_renderer import render_timer_card
-from services.duration_parser import format_seconds
+from services.duration_parser import format_minutes, format_seconds
+from services.scheduler import task_is_timed, task_remaining_mins
 from services.study_tracker import StudyTracker
+from services.syllabus import format_subject_topic
 from services.voice_audio import VoiceAudioService
 
 logger = logging.getLogger(__name__)
@@ -627,15 +629,22 @@ class TimerEngine:
         for m in humans:
             info = await self.tracker.get_live_session_info(int(room["guild_id"]), m.id, at_utc=now)
             prefs = await self.db.get_user_prefs(m.id)
-            subj = (info.get("subject_tag") if info else prefs.get("last_subject")) or ""
+            raw_subj = info.get("subject_tag") if info else prefs.get("last_subject")
+            raw_topic = info.get("topic_tag") if info else prefs.get("last_topic")
+            subj = format_subject_topic(raw_subj, raw_topic) if raw_subj else ""
             f_secs = info["focus_secs"] if info else 0
             linked_tid = info.get("linked_task_id") if info else None
             todo_extra = ""
             if linked_tid:
                 lt = await self.db.get_plan_task(int(linked_tid))
                 if lt:
-                    rem_m = max(0, int(lt["total_mins"]) - (int(lt.get("logged_focus_secs", 0)) // 60))
-                    todo_extra = f" (`{rem_m}m left`)"
+                    if task_is_timed(lt):
+                        rem_m = task_remaining_mins(lt)
+                        todo_extra = f" (`{rem_m}m left`)"
+                    else:
+                        done_m = int(lt.get("logged_focus_secs", 0)) // 60
+                        if done_m > 0:
+                            todo_extra = f" (`{format_minutes(done_m)}`)"
             participants.append({"name": m.display_name, "subject": subj, "focus_secs": f_secs})
             subj_str = f" — `{subj}`{todo_extra}" if subj else ""
             f_str = format_seconds(f_secs) if f_secs > 0 else "just joined"

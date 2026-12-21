@@ -9,6 +9,12 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 
 from config import SCHEMA_PATH
+from services.syllabus import (
+    SUBJECTS,
+    normalize_subject,
+    normalize_topic_key,
+    resolve_builtin_topic,
+)
 
 
 def utc_now() -> datetime:
@@ -84,6 +90,8 @@ class Database:
             ("pomodoro_rooms", "require_video", "INTEGER NOT NULL DEFAULT 0"),
             ("pomodoro_rooms", "timer_mode", "TEXT NOT NULL DEFAULT 'individual'"),
             ("user_preferences", "display_name", "TEXT"),
+            ("user_preferences", "last_topic", "TEXT"),
+            ("user_preferences", "task_reminders_enabled", "INTEGER NOT NULL DEFAULT 0"),
             ("user_preferences", "pomo_focus_mins", "INTEGER NOT NULL DEFAULT 50"),
             ("user_preferences", "pomo_short_break_mins", "INTEGER NOT NULL DEFAULT 10"),
             ("user_preferences", "pomo_long_break_every", "INTEGER NOT NULL DEFAULT 3"),
@@ -91,10 +99,16 @@ class Database:
             ("user_preferences", "meal_config_json", "TEXT"),
             ("user_preferences", "phase_alert_mode", "TEXT NOT NULL DEFAULT 'dm_and_chat'"),
             ("daily_plans", "meals_json", "TEXT"),
+            ("plan_tasks", "topic", "TEXT"),
             ("plan_tasks", "logged_focus_secs", "INTEGER NOT NULL DEFAULT 0"),
+            ("plan_tasks", "user_reminder_at", "TEXT"),
+            ("plan_tasks", "reminder_sent", "INTEGER NOT NULL DEFAULT 0"),
             ("daily_checkins", "free_nudge_at", "TEXT"),
+            ("active_voice_sessions", "topic_tag", "TEXT"),
+            ("study_logs", "topic_tag", "TEXT"),
             ("study_logs", "linked_task_id", "INTEGER"),
             ("study_logs", "allocated_focus_secs", "INTEGER NOT NULL DEFAULT 0"),
+            ("mcq_results", "topic", "TEXT"),
         ]
         migrated_timer_mode = False
         for table, column, col_def in migrations:
@@ -374,14 +388,15 @@ class Database:
         focus_secs: int = 0,
         break_secs: int = 0,
         subject_tag: str | None = None,
+        topic_tag: str | None = None,
         linked_task_id: int | None = None,
     ) -> None:
         await self.execute(
             """
             INSERT OR REPLACE INTO active_voice_sessions (
                 guild_id, user_id, channel_id, started_at, last_checkpoint_at,
-                last_stage_state, focus_secs, break_secs, subject_tag, linked_task_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_stage_state, focus_secs, break_secs, subject_tag, topic_tag, linked_task_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 guild_id,
@@ -393,6 +408,7 @@ class Database:
                 focus_secs,
                 break_secs,
                 subject_tag,
+                topic_tag,
                 linked_task_id,
             ),
         )
@@ -440,6 +456,7 @@ class Database:
         focus_secs: int,
         break_secs: int,
         subject_tag: str | None = None,
+        topic_tag: str | None = None,
         linked_task_id: int | None = None,
         allocated_focus_secs: int = 0,
     ) -> int:
@@ -448,8 +465,8 @@ class Database:
             INSERT INTO study_logs (
                 guild_id, user_id, channel_id, study_date, started_at,
                 ended_at, duration_secs, focus_secs, break_secs, subject_tag,
-                linked_task_id, allocated_focus_secs
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                topic_tag, linked_task_id, allocated_focus_secs
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 guild_id,
@@ -462,6 +479,7 @@ class Database:
                 focus_secs,
                 break_secs,
                 subject_tag,
+                topic_tag,
                 linked_task_id,
                 allocated_focus_secs,
             ),
@@ -488,18 +506,29 @@ class Database:
         task_id: int,
         max_secs: int | None = None,
     ) -> int:
-        """Atomically allocate unallocated Free Study logs from study_date onto a To-Do task."""
+        """
+        Atomically allocate unallocated Free Study logs from study_date onto a To-Do task.
+        Splits study_logs rows cleanly on partial allocation so per-subject & per-topic
+        leaderboards reflect exact minutes with zero double-counting.
+        """
         conn = self._require_conn()
         async with self._write_lock:
-            async with conn.execute("SELECT id, title, subject FROM plan_tasks WHERE id = ?", (int(task_id),)) as cur:
+            async with conn.execute(
+                "SELECT id, title, subject, topic FROM plan_tasks WHERE id = ?",
+                (int(task_id),),
+            ) as cur:
                 t_row = await cur.fetchone()
             if t_row is None:
                 return 0
-            task_subj = str((t_row["subject"] or t_row["title"] or "Study"))[:40]
+            raw_subj = t_row["subject"] or t_row["title"] or "General / Mixed"
+            task_subj = (normalize_subject(str(raw_subj)) or str(raw_subj).strip())[:80]
+            task_topic = str(t_row["topic"]).strip()[:80] if t_row["topic"] else None
 
             async with conn.execute(
                 """
-                SELECT id, focus_secs, COALESCE(allocated_focus_secs, 0) AS alloc, subject_tag
+                SELECT id, channel_id, study_date, started_at, ended_at, duration_secs,
+                       focus_secs, break_secs, COALESCE(allocated_focus_secs, 0) AS alloc,
+                       subject_tag, topic_tag
                 FROM study_logs
                 WHERE guild_id = ? AND user_id = ? AND study_date = ?
                   AND linked_task_id IS NULL
@@ -515,16 +544,52 @@ class Database:
             for log in logs:
                 if rem_budget <= 0:
                     break
-                avail = int(log["focus_secs"]) - int(log["alloc"])
+                orig_focus = int(log["focus_secs"])
+                orig_alloc = int(log["alloc"])
+                avail = orig_focus - orig_alloc
                 if avail <= 0:
                     continue
                 take = min(avail, rem_budget)
-                new_alloc = int(log["alloc"]) + take
-                new_subj = log["subject_tag"] or (task_subj if take >= avail // 2 else None)
-                await conn.execute(
-                    "UPDATE study_logs SET allocated_focus_secs = ?, subject_tag = ? WHERE id = ?",
-                    (new_alloc, new_subj, int(log["id"])),
-                )
+                if take == avail and orig_alloc == 0:
+                    await conn.execute(
+                        """
+                        UPDATE study_logs
+                        SET allocated_focus_secs = ?, linked_task_id = ?, subject_tag = ?, topic_tag = ?
+                        WHERE id = ?
+                        """,
+                        (orig_focus, int(task_id), task_subj, task_topic, int(log["id"])),
+                    )
+                else:
+                    # Split row: subtract `take` from original unlinked row and insert an allocated slice
+                    new_orig_focus = orig_focus - take
+                    new_orig_dur = max(0, int(log["duration_secs"]) - take)
+                    await conn.execute(
+                        "UPDATE study_logs SET focus_secs = ?, duration_secs = ? WHERE id = ?",
+                        (new_orig_focus, new_orig_dur, int(log["id"])),
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO study_logs (
+                            guild_id, user_id, channel_id, study_date, started_at, ended_at,
+                            duration_secs, focus_secs, break_secs, subject_tag, topic_tag,
+                            linked_task_id, allocated_focus_secs
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                        """,
+                        (
+                            guild_id,
+                            user_id,
+                            int(log["channel_id"]),
+                            str(log["study_date"]),
+                            str(log["started_at"]),
+                            str(log["ended_at"]),
+                            take,
+                            take,
+                            task_subj,
+                            task_topic,
+                            int(task_id),
+                            take,
+                        ),
+                    )
                 total_taken += take
                 rem_budget -= take
 
@@ -599,25 +664,74 @@ class Database:
     async def get_user_subject_breakdown(
         self, guild_id: int, user_id: int, start_date: str, end_date: str
     ) -> list[dict[str, Any]]:
-        return await self.fetchall(
+        rows = await self.fetchall(
             """
-            SELECT COALESCE(NULLIF(TRIM(subject_tag), ''), 'General Study') AS subject,
-                   COALESCE(SUM(focus_secs), 0) AS focus_secs
+            SELECT subject_tag, COALESCE(SUM(focus_secs), 0) AS focus_secs
             FROM study_logs
             WHERE guild_id = ? AND user_id = ? AND study_date BETWEEN ? AND ? AND focus_secs > 0
-            GROUP BY subject
-            ORDER BY focus_secs DESC
+            GROUP BY subject_tag
             """,
             (guild_id, user_id, start_date, end_date),
         )
+        totals: dict[str, int] = {}
+        for r in rows:
+            raw = (r.get("subject_tag") or "").strip()
+            subj = (normalize_subject(raw) or raw) if raw else "Free / Untagged"
+            totals[subj] = totals.get(subj, 0) + int(r["focus_secs"])
+        out = [{"subject": k, "focus_secs": v} for k, v in totals.items() if v > 0]
+        out.sort(key=lambda r: r["focus_secs"], reverse=True)
+        return out
+
+    async def get_user_topic_breakdown(
+        self, guild_id: int, user_id: int, start_date: str, end_date: str
+    ) -> list[dict[str, Any]]:
+        rows = await self.fetchall(
+            """
+            SELECT subject_tag, topic_tag, COALESCE(SUM(focus_secs), 0) AS focus_secs
+            FROM study_logs
+            WHERE guild_id = ? AND user_id = ? AND study_date BETWEEN ? AND ? AND focus_secs > 0
+            GROUP BY subject_tag, topic_tag
+            """,
+            (guild_id, user_id, start_date, end_date),
+        )
+        totals: dict[tuple[str, str | None], int] = {}
+        for r in rows:
+            raw_s = (r.get("subject_tag") or "").strip()
+            subj = (normalize_subject(raw_s) or raw_s) if raw_s else "Free / Untagged"
+            raw_t = (r.get("topic_tag") or "").strip() or None
+            key = (subj, raw_t)
+            totals[key] = totals.get(key, 0) + int(r["focus_secs"])
+        out = [
+            {"subject": k[0], "topic": k[1], "focus_secs": v}
+            for k, v in totals.items()
+            if v > 0
+        ]
+        out.sort(key=lambda r: r["focus_secs"], reverse=True)
+        return out
 
     async def get_focus_leaderboard(
         self,
         guild_id: int,
         start_date: str | None = None,
         end_date: str | None = None,
+        subject: str | None = None,
+        topic: str | None = None,
     ) -> list[dict[str, Any]]:
-        if start_date and end_date:
+        if not subject and not topic:
+            if start_date and end_date:
+                return await self.fetchall(
+                    """
+                    SELECT s.user_id,
+                           COALESCE(SUM(s.focus_secs), 0) AS focus_secs,
+                           MAX(up.display_name) AS display_name
+                    FROM study_logs s
+                    LEFT JOIN user_preferences up ON up.user_id = s.user_id
+                    WHERE s.guild_id = ? AND s.study_date BETWEEN ? AND ? AND s.focus_secs > 0
+                    GROUP BY s.user_id
+                    ORDER BY focus_secs DESC
+                    """,
+                    (guild_id, start_date, end_date),
+                )
             return await self.fetchall(
                 """
                 SELECT s.user_id,
@@ -625,25 +739,61 @@ class Database:
                        MAX(up.display_name) AS display_name
                 FROM study_logs s
                 LEFT JOIN user_preferences up ON up.user_id = s.user_id
-                WHERE s.guild_id = ? AND s.study_date BETWEEN ? AND ? AND s.focus_secs > 0
+                WHERE s.guild_id = ? AND s.focus_secs > 0
                 GROUP BY s.user_id
                 ORDER BY focus_secs DESC
                 """,
+                (guild_id,),
+            )
+
+        if start_date and end_date:
+            raw_rows = await self.fetchall(
+                """
+                SELECT s.user_id, s.focus_secs, s.subject_tag, s.topic_tag, up.display_name
+                FROM study_logs s
+                LEFT JOIN user_preferences up ON up.user_id = s.user_id
+                WHERE s.guild_id = ? AND s.study_date BETWEEN ? AND ? AND s.focus_secs > 0
+                """,
                 (guild_id, start_date, end_date),
             )
-        return await self.fetchall(
-            """
-            SELECT s.user_id,
-                   COALESCE(SUM(s.focus_secs), 0) AS focus_secs,
-                   MAX(up.display_name) AS display_name
-            FROM study_logs s
-            LEFT JOIN user_preferences up ON up.user_id = s.user_id
-            WHERE s.guild_id = ? AND s.focus_secs > 0
-            GROUP BY s.user_id
-            ORDER BY focus_secs DESC
-            """,
-            (guild_id,),
-        )
+        else:
+            raw_rows = await self.fetchall(
+                """
+                SELECT s.user_id, s.focus_secs, s.subject_tag, s.topic_tag, up.display_name
+                FROM study_logs s
+                LEFT JOIN user_preferences up ON up.user_id = s.user_id
+                WHERE s.guild_id = ? AND s.focus_secs > 0
+                """,
+                (guild_id,),
+            )
+
+        target_subj = normalize_subject(subject) or (subject.strip() if subject else None)
+        target_topic_key = normalize_topic_key(topic) if topic else None
+
+        user_totals: dict[int, int] = {}
+        user_names: dict[int, str | None] = {}
+        for r in raw_rows:
+            raw_s = (r.get("subject_tag") or "").strip()
+            row_subj = normalize_subject(raw_s) or (raw_s if raw_s else None)
+            if target_subj is not None:
+                if row_subj is None or row_subj.lower() != target_subj.lower():
+                    continue
+            if target_topic_key is not None:
+                row_t = normalize_topic_key(str(r.get("topic_tag") or ""))
+                if row_t != target_topic_key:
+                    continue
+            uid = int(r["user_id"])
+            user_totals[uid] = user_totals.get(uid, 0) + int(r["focus_secs"])
+            if uid not in user_names or not user_names[uid]:
+                user_names[uid] = r.get("display_name")
+
+        ranked = [
+            {"user_id": uid, "focus_secs": secs, "display_name": user_names.get(uid)}
+            for uid, secs in user_totals.items()
+            if secs > 0
+        ]
+        ranked.sort(key=lambda r: r["focus_secs"], reverse=True)
+        return ranked
 
     # ----- Daily Plans & To-Do Tasks -----
 
@@ -695,9 +845,10 @@ class Database:
         task_type: str,
         title: str,
         subject: str | None,
+        topic: str | None = None,
         raw_video_mins: int = 0,
         playback_speed: float = 1.5,
-        notes_ratio: float = 0.5,
+        notes_ratio: float = 0.0,
         module_count: int = 0,
         mcq_count: int = 0,
         mcq_pace_mins: float = 1.0,
@@ -705,6 +856,9 @@ class Database:
         estimated_study_mins: int = 0,
         estimated_notes_mins: int = 0,
         total_mins: int = 0,
+        user_reminder_at: str | None = None,
+        reminder_sent: int = 0,
+        logged_focus_secs: int = 0,
         status: str = "pending",
     ) -> dict[str, Any]:
         row = await self.fetchone(
@@ -715,16 +869,18 @@ class Database:
         task_id = await self.execute(
             """
             INSERT INTO plan_tasks (
-                plan_id, task_type, title, subject, raw_video_mins, playback_speed,
+                plan_id, task_type, title, subject, topic, raw_video_mins, playback_speed,
                 notes_ratio, module_count, mcq_count, mcq_pace_mins, quick_review_mins,
-                estimated_study_mins, estimated_notes_mins, total_mins, status, sort_order
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                estimated_study_mins, estimated_notes_mins, total_mins, logged_focus_secs,
+                user_reminder_at, reminder_sent, status, sort_order
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 plan_id,
                 task_type,
                 title,
                 subject,
+                topic,
                 raw_video_mins,
                 playback_speed,
                 notes_ratio,
@@ -735,6 +891,9 @@ class Database:
                 estimated_study_mins,
                 estimated_notes_mins,
                 total_mins,
+                logged_focus_secs,
+                user_reminder_at,
+                reminder_sent,
                 status,
                 next_order,
             ),
@@ -791,21 +950,154 @@ class Database:
         )
         await self.execute("UPDATE daily_plans SET is_generated = 0 WHERE id = ?", (plan_id,))
 
-    async def get_pending_tasks_for_late_check(self, guild_id: int, plan_date: str) -> list[dict[str, Any]]:
+    async def get_pending_user_task_reminders(self, guild_id: int, now_iso: str) -> list[dict[str, Any]]:
+        """Return opt-in user-designated task reminders that are due and not yet sent."""
         return await self.fetchall(
             """
             SELECT pt.*, dp.guild_id, dp.user_id, dp.plan_date
             FROM plan_tasks pt
             JOIN daily_plans dp ON dp.id = pt.plan_id
-            WHERE dp.guild_id = ? AND dp.plan_date = ?
-              AND dp.is_generated = 1
-              AND pt.status = 'pending'
-              AND pt.scheduled_end IS NOT NULL
-              AND pt.late_reminder_sent = 0
-            ORDER BY pt.sort_order ASC
+            JOIN user_preferences up ON up.user_id = dp.user_id
+            WHERE dp.guild_id = ?
+              AND pt.status IN ('pending', 'in_progress')
+              AND pt.user_reminder_at IS NOT NULL
+              AND pt.user_reminder_at <= ?
+              AND COALESCE(pt.reminder_sent, 0) = 0
+              AND COALESCE(up.task_reminders_enabled, 0) = 1
+            ORDER BY pt.user_reminder_at ASC
             """,
-            (guild_id, plan_date),
+            (guild_id, now_iso),
         )
+
+    async def bulk_defer_pending_tasks(
+        self,
+        guild_id: int,
+        user_id: int,
+        from_date: str,
+        to_date: str,
+    ) -> int:
+        """Bulk-move pending/in_progress tasks from `from_date` to `to_date` cleanly."""
+        src_plan = await self.get_daily_plan(guild_id, user_id, from_date)
+        if src_plan is None:
+            return 0
+        src_tasks = await self.get_plan_tasks(int(src_plan["id"]))
+        to_move = [t for t in src_tasks if t["status"] in ("pending", "in_progress")]
+        if not to_move:
+            return 0
+        prefs = await self.get_user_prefs(user_id)
+        dst_plan = await self.get_or_create_daily_plan(
+            guild_id,
+            user_id,
+            to_date,
+            start_time=prefs.get("wake_time", "06:00"),
+            target_bedtime="23:00",
+        )
+        moved = 0
+        for t in to_move:
+            shifted_rem: str | None = None
+            if t.get("user_reminder_at"):
+                dt = parse_iso_utc(t["user_reminder_at"])
+                if dt is not None:
+                    shifted_rem = (dt + timedelta(days=1)).isoformat()
+            await self.add_plan_task(
+                plan_id=int(dst_plan["id"]),
+                task_type=t["task_type"],
+                title=t["title"],
+                subject=t.get("subject"),
+                topic=t.get("topic"),
+                raw_video_mins=int(t.get("raw_video_mins", 0)),
+                playback_speed=float(t.get("playback_speed", 1.5)),
+                notes_ratio=float(t.get("notes_ratio", 0.0)),
+                module_count=int(t.get("module_count", 0)),
+                mcq_count=int(t.get("mcq_count", 0)),
+                mcq_pace_mins=float(t.get("mcq_pace_mins", 1.0)),
+                quick_review_mins=int(t.get("quick_review_mins", 0)),
+                estimated_study_mins=int(t.get("estimated_study_mins", 0)),
+                estimated_notes_mins=int(t.get("estimated_notes_mins", 0)),
+                total_mins=int(t.get("total_mins", 0)),
+                logged_focus_secs=int(t.get("logged_focus_secs", 0)),
+                user_reminder_at=shifted_rem,
+                reminder_sent=0,
+            )
+            await self.update_plan_task(int(t["id"]), status="deferred")
+            moved += 1
+        return moved
+
+    # ----- Custom Topics -----
+
+    async def add_or_use_custom_topic(
+        self,
+        guild_id: int,
+        subject: str,
+        topic_name: str,
+        user_id: int,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """
+        Save or bump usage of a custom topic under `subject`.
+        Returns (canonical_topic_name, custom_row_or_none_if_builtin).
+        """
+        canon_subj = normalize_subject(subject) or subject.strip()
+        clean = " ".join(topic_name.strip().split())[:80]
+        if not clean:
+            raise ValueError("Topic name cannot be empty.")
+        key = normalize_topic_key(clean)
+        # Check if it already matches a built-in syllabus topic
+        resolved = resolve_builtin_topic(canon_subj, clean)
+        from services.syllabus import get_builtin_topics
+        for bt in get_builtin_topics(canon_subj):
+            if normalize_topic_key(bt) == key:
+                return bt, None
+
+        now_iso = utc_now_iso()
+        await self.execute(
+            """
+            INSERT INTO custom_topics (
+                guild_id, subject, topic_name, topic_key, created_by, use_count, last_used_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            ON CONFLICT (guild_id, subject, topic_key) DO UPDATE SET
+                use_count = custom_topics.use_count + 1,
+                last_used_at = excluded.last_used_at
+            """,
+            (guild_id, canon_subj, clean, key, user_id, now_iso, now_iso),
+        )
+        row = await self.fetchone(
+            "SELECT * FROM custom_topics WHERE guild_id = ? AND subject = ? AND topic_key = ?",
+            (guild_id, canon_subj, key),
+        )
+        return (str(row["topic_name"]) if row else clean), row
+
+    async def list_custom_topics(
+        self,
+        guild_id: int,
+        subject: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        if subject:
+            canon_subj = normalize_subject(subject) or subject.strip()
+            return await self.fetchall(
+                """
+                SELECT * FROM custom_topics
+                WHERE guild_id = ? AND subject = ?
+                ORDER BY use_count DESC, last_used_at DESC, id DESC
+                LIMIT ?
+                """,
+                (guild_id, canon_subj, limit),
+            )
+        return await self.fetchall(
+            """
+            SELECT * FROM custom_topics
+            WHERE guild_id = ?
+            ORDER BY use_count DESC, last_used_at DESC, id DESC
+            LIMIT ?
+            """,
+            (guild_id, limit),
+        )
+
+    async def get_custom_topic(self, topic_id: int) -> dict[str, Any] | None:
+        return await self.fetchone("SELECT * FROM custom_topics WHERE id = ?", (int(topic_id),))
+
+    async def delete_custom_topic(self, topic_id: int) -> None:
+        await self.execute("DELETE FROM custom_topics WHERE id = ?", (int(topic_id),))
 
     # ----- MCQ Results -----
 
@@ -821,20 +1113,24 @@ class Database:
         correct_answers: int,
         accuracy_pct: float,
         notes: str | None = None,
+        topic: str | None = None,
     ) -> dict[str, Any]:
+        canon_subj = normalize_subject(subject) or subject.strip()[:80]
+        clean_topic = " ".join(topic.strip().split())[:80] if topic else None
         rid = await self.execute(
             """
             INSERT INTO mcq_results (
-                guild_id, user_id, plan_task_id, study_date, subject,
+                guild_id, user_id, plan_task_id, study_date, subject, topic,
                 module_count, total_questions, correct_answers, accuracy_pct, notes, logged_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 guild_id,
                 user_id,
                 plan_task_id,
                 study_date,
-                subject,
+                canon_subj,
+                clean_topic,
                 module_count,
                 total_questions,
                 correct_answers,
@@ -995,49 +1291,137 @@ class Database:
 
         return {"today": _pack(today), "week": _pack(week), "total": _pack(total)}
 
-    async def get_mcq_leaderboard(
+    async def get_user_mcq_subject_breakdown(
         self,
         guild_id: int,
+        user_id: int,
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> list[dict[str, Any]]:
         if start_date and end_date:
             rows = await self.fetchall(
                 """
-                SELECT m.user_id,
-                       SUM(m.total_questions) AS total_questions,
-                       SUM(m.correct_answers) AS correct_answers,
-                       COUNT(*) AS entries,
-                       MAX(up.display_name) AS display_name
-                FROM mcq_results m
-                LEFT JOIN user_preferences up ON up.user_id = m.user_id
-                WHERE m.guild_id = ? AND m.study_date BETWEEN ? AND ?
-                  AND COALESCE(up.mcq_leaderboard_public, 1) = 1
-                GROUP BY m.user_id
-                HAVING total_questions > 0
+                SELECT subject, topic, total_questions, correct_answers
+                FROM mcq_results
+                WHERE guild_id = ? AND user_id = ? AND study_date BETWEEN ? AND ?
                 """,
-                (guild_id, start_date, end_date),
+                (guild_id, user_id, start_date, end_date),
             )
         else:
             rows = await self.fetchall(
                 """
+                SELECT subject, topic, total_questions, correct_answers
+                FROM mcq_results
+                WHERE guild_id = ? AND user_id = ?
+                """,
+                (guild_id, user_id),
+            )
+        by_subj: dict[str, list[int]] = {}
+        for r in rows:
+            raw_s = str(r.get("subject") or "").strip()
+            subj = normalize_subject(raw_s) or raw_s or "General / Mixed"
+            pair = by_subj.setdefault(subj, [0, 0])
+            pair[0] += int(r["total_questions"])
+            pair[1] += int(r["correct_answers"])
+        out = []
+        for subj, (q, c) in by_subj.items():
+            if q > 0:
+                out.append(
+                    {
+                        "subject": subj,
+                        "questions": q,
+                        "correct": c,
+                        "accuracy_pct": round((c / q) * 100.0, 1),
+                    }
+                )
+        out.sort(key=lambda r: (r["questions"], r["accuracy_pct"]), reverse=True)
+        return out
+
+    async def get_mcq_leaderboard(
+        self,
+        guild_id: int,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        subject: str | None = None,
+        topic: str | None = None,
+        sort_by: str = "accuracy",  # 'accuracy' | 'volume'
+        min_questions: int = 0,
+    ) -> list[dict[str, Any]]:
+        if start_date and end_date:
+            raw_rows = await self.fetchall(
+                """
                 SELECT m.user_id,
-                       SUM(m.total_questions) AS total_questions,
-                       SUM(m.correct_answers) AS correct_answers,
-                       COUNT(*) AS entries,
-                       MAX(up.display_name) AS display_name
+                       m.subject,
+                       m.topic,
+                       m.total_questions,
+                       m.correct_answers,
+                       up.display_name
+                FROM mcq_results m
+                LEFT JOIN user_preferences up ON up.user_id = m.user_id
+                WHERE m.guild_id = ? AND m.study_date BETWEEN ? AND ?
+                  AND COALESCE(up.mcq_leaderboard_public, 1) = 1
+                """,
+                (guild_id, start_date, end_date),
+            )
+        else:
+            raw_rows = await self.fetchall(
+                """
+                SELECT m.user_id,
+                       m.subject,
+                       m.topic,
+                       m.total_questions,
+                       m.correct_answers,
+                       up.display_name
                 FROM mcq_results m
                 LEFT JOIN user_preferences up ON up.user_id = m.user_id
                 WHERE m.guild_id = ?
                   AND COALESCE(up.mcq_leaderboard_public, 1) = 1
-                GROUP BY m.user_id
-                HAVING total_questions > 0
                 """,
                 (guild_id,),
             )
-        for row in rows:
-            q = int(row["total_questions"])
-            c = int(row["correct_answers"])
-            row["accuracy_pct"] = round((c / q) * 100.0, 1) if q > 0 else 0.0
-        rows.sort(key=lambda r: (r["accuracy_pct"], r["total_questions"]), reverse=True)
+
+        target_subj = normalize_subject(subject) or (subject.strip() if subject else None)
+        target_topic_key = normalize_topic_key(topic) if topic else None
+
+        agg: dict[int, dict[str, Any]] = {}
+        for r in raw_rows:
+            raw_s = str(r.get("subject") or "").strip()
+            row_subj = normalize_subject(raw_s) or (raw_s if raw_s else None)
+            if target_subj is not None:
+                if row_subj is None or row_subj.lower() != target_subj.lower():
+                    continue
+            if target_topic_key is not None:
+                row_t = normalize_topic_key(str(r.get("topic") or ""))
+                if row_t != target_topic_key:
+                    continue
+            uid = int(r["user_id"])
+            entry = agg.setdefault(
+                uid,
+                {
+                    "user_id": uid,
+                    "total_questions": 0,
+                    "correct_answers": 0,
+                    "entries": 0,
+                    "display_name": r.get("display_name"),
+                },
+            )
+            entry["total_questions"] += int(r["total_questions"])
+            entry["correct_answers"] += int(r["correct_answers"])
+            entry["entries"] += 1
+            if not entry["display_name"] and r.get("display_name"):
+                entry["display_name"] = r.get("display_name")
+
+        rows: list[dict[str, Any]] = []
+        for entry in agg.values():
+            q = int(entry["total_questions"])
+            c = int(entry["correct_answers"])
+            if q <= 0 or q < min_questions:
+                continue
+            entry["accuracy_pct"] = round((c / q) * 100.0, 1)
+            rows.append(entry)
+
+        if sort_by == "volume":
+            rows.sort(key=lambda r: (r["total_questions"], r["accuracy_pct"]), reverse=True)
+        else:
+            rows.sort(key=lambda r: (r["accuracy_pct"], r["total_questions"]), reverse=True)
         return rows

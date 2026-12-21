@@ -61,13 +61,14 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     ping_on_stage INTEGER NOT NULL DEFAULT 1,
     auto_checkin_enabled INTEGER NOT NULL DEFAULT 1,
     late_reminders_enabled INTEGER NOT NULL DEFAULT 1,
+    task_reminders_enabled INTEGER NOT NULL DEFAULT 0,
     profile_public INTEGER NOT NULL DEFAULT 1,
     mcq_leaderboard_public INTEGER NOT NULL DEFAULT 1,
     daily_goal_mins INTEGER NOT NULL DEFAULT 600,
     wake_time TEXT NOT NULL DEFAULT '06:00',
     target_sleep_mins INTEGER NOT NULL DEFAULT 480,
     video_speed REAL NOT NULL DEFAULT 1.5,
-    video_notes_ratio REAL NOT NULL DEFAULT 0.5,
+    video_notes_ratio REAL NOT NULL DEFAULT 0.0,
     mcq_pace_mins REAL NOT NULL DEFAULT 1.0,
     include_meals INTEGER NOT NULL DEFAULT 1,
     energy_order INTEGER NOT NULL DEFAULT 1,
@@ -79,7 +80,8 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     winddown_dm_enabled INTEGER NOT NULL DEFAULT 0,
     meal_config_json TEXT,
     phase_alert_mode TEXT NOT NULL DEFAULT 'dm_and_chat',
-    last_subject TEXT
+    last_subject TEXT,
+    last_topic TEXT
 );
 
 CREATE TABLE IF NOT EXISTS daily_checkins (
@@ -112,6 +114,7 @@ CREATE TABLE IF NOT EXISTS active_voice_sessions (
     focus_secs INTEGER NOT NULL DEFAULT 0,
     break_secs INTEGER NOT NULL DEFAULT 0,
     subject_tag TEXT,
+    topic_tag TEXT,
     linked_task_id INTEGER,
     PRIMARY KEY (guild_id, user_id)
 );
@@ -128,11 +131,13 @@ CREATE TABLE IF NOT EXISTS study_logs (
     focus_secs INTEGER NOT NULL,
     break_secs INTEGER NOT NULL,
     subject_tag TEXT,
+    topic_tag TEXT,
     linked_task_id INTEGER,
     allocated_focus_secs INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_study_logs_guild_date ON study_logs (guild_id, study_date, user_id);
 CREATE INDEX IF NOT EXISTS idx_study_logs_user ON study_logs (guild_id, user_id, study_date);
+CREATE INDEX IF NOT EXISTS idx_study_logs_subject ON study_logs (guild_id, study_date, subject_tag);
 
 CREATE TABLE IF NOT EXISTS daily_plans (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -153,9 +158,10 @@ CREATE TABLE IF NOT EXISTS plan_tasks (
     task_type TEXT NOT NULL,
     title TEXT NOT NULL,
     subject TEXT,
+    topic TEXT,
     raw_video_mins INTEGER NOT NULL DEFAULT 0,
     playback_speed REAL NOT NULL DEFAULT 1.5,
-    notes_ratio REAL NOT NULL DEFAULT 0.5,
+    notes_ratio REAL NOT NULL DEFAULT 0.0,
     module_count INTEGER NOT NULL DEFAULT 0,
     mcq_count INTEGER NOT NULL DEFAULT 0,
     mcq_pace_mins REAL NOT NULL DEFAULT 1.0,
@@ -166,6 +172,8 @@ CREATE TABLE IF NOT EXISTS plan_tasks (
     logged_focus_secs INTEGER NOT NULL DEFAULT 0,
     scheduled_start TEXT,
     scheduled_end TEXT,
+    user_reminder_at TEXT,
+    reminder_sent INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
     late_reminder_sent INTEGER NOT NULL DEFAULT 0,
     completed_at TEXT,
@@ -181,6 +189,7 @@ CREATE TABLE IF NOT EXISTS mcq_results (
     plan_task_id INTEGER,
     study_date TEXT NOT NULL,
     subject TEXT NOT NULL,
+    topic TEXT,
     module_count INTEGER NOT NULL DEFAULT 1,
     total_questions INTEGER NOT NULL,
     correct_answers INTEGER NOT NULL,
@@ -191,6 +200,21 @@ CREATE TABLE IF NOT EXISTS mcq_results (
 );
 CREATE INDEX IF NOT EXISTS idx_mcq_results_guild_date ON mcq_results (guild_id, study_date, user_id);
 CREATE INDEX IF NOT EXISTS idx_mcq_results_user ON mcq_results (guild_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_mcq_results_subject ON mcq_results (guild_id, study_date, subject);
+
+CREATE TABLE IF NOT EXISTS custom_topics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    subject TEXT NOT NULL,
+    topic_name TEXT NOT NULL,
+    topic_key TEXT NOT NULL,
+    created_by INTEGER NOT NULL,
+    use_count INTEGER NOT NULL DEFAULT 1,
+    last_used_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (guild_id, subject, topic_key)
+);
+CREATE INDEX IF NOT EXISTS idx_custom_topics_lookup ON custom_topics (guild_id, subject, use_count DESC, last_used_at DESC);
 
 CREATE TABLE IF NOT EXISTS personal_study_timers (
     guild_id INTEGER NOT NULL,

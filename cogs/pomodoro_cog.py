@@ -8,6 +8,14 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from services.syllabus import (
+    filter_subject_choices,
+    filter_topic_choices,
+    format_subject_topic,
+    infer_subject_from_topic,
+    normalize_subject,
+)
+
 if TYPE_CHECKING:
     from bot import StudyBot
 
@@ -195,20 +203,58 @@ class PomodoroCog(commands.Cog):
                 kwargs["file"] = payload["file"]
             await interaction.followup.send(**kwargs)
 
-    @app_commands.command(name="subject", description="Set or clear what subject you are studying in voice chat.")
-    @app_commands.describe(topic="Subject or topic (leave blank to clear)")
+    async def _ac_subject(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return [app_commands.Choice(name=s, value=s) for s in filter_subject_choices(current)]
+
+    async def _ac_topic(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        ns = getattr(interaction, "namespace", None)
+        raw_subj = getattr(ns, "subject", None) if ns else None
+        gid = interaction.guild.id if interaction.guild else None
+        topics = await filter_topic_choices(self.bot.db, gid, raw_subj, current)
+        return [app_commands.Choice(name=t[:100], value=t) for t in topics]
+
+    @app_commands.command(name="subject", description="Set or clear what subject & topic you are studying in voice chat.")
+    @app_commands.describe(
+        subject="Subject (leave both blank to clear)",
+        topic="Optional chapter / topic (supports custom topics)",
+    )
+    @app_commands.autocomplete(subject=_ac_subject, topic=_ac_topic)
     @app_commands.guild_only()
     async def cmd_subject(
         self,
         interaction: discord.Interaction,
-        topic: app_commands.Range[str, 1, 40] | None = None,
+        subject: app_commands.Range[str, 1, 80] | None = None,
+        topic: app_commands.Range[str, 1, 80] | None = None,
     ) -> None:
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
             return
+
+        clean_subj: str | None = None
+        clean_topic: str | None = topic.strip()[:80] if (topic and topic.strip()) else None
+
+        if subject and subject.strip():
+            clean_subj = normalize_subject(subject) or subject.strip()[:80]
+        elif clean_topic:
+            clean_subj = infer_subject_from_topic(clean_topic) or "General / Mixed"
+
+        if clean_subj and clean_topic:
+            clean_topic, _ = await self.bot.db.add_or_use_custom_topic(
+                interaction.guild.id, clean_subj, clean_topic, interaction.user.id
+            )
+
         await self.bot.tracker.set_subject(
             interaction.guild.id,
             interaction.user.id,
-            topic,
+            clean_subj,
+            topic=clean_topic,
             linked_task_id=None,
             credit_existing_focus=True,
         )
@@ -228,7 +274,11 @@ class PomodoroCog(commands.Cog):
                     await self.bot.personal.refresh_personal_clock(
                         interaction.guild.id, interaction.user.id
                     )
-        msg = f"📚 Study subject set to **{topic}**." if topic else "🧹 Study subject cleared."
+        if clean_subj:
+            lbl = format_subject_topic(clean_subj, clean_topic)
+            msg = f"📚 Study subject set to **{lbl}**."
+        else:
+            msg = "🧹 Study subject cleared."
         await interaction.response.send_message(msg, ephemeral=True)
 
 

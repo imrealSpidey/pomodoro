@@ -1,3 +1,6 @@
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import pytest
 
 from services.duration_parser import (
@@ -6,6 +9,8 @@ from services.duration_parser import (
     parse_clock_time,
     parse_duration_minutes,
     parse_mcq_score,
+    parse_optional_notes_input,
+    parse_reminder_datetime,
 )
 
 
@@ -53,3 +58,20 @@ def test_formatting():
     assert format_minutes(45) == "45m"
     assert format_hhmm_12h("06:00") == "6:00 AM"
     assert format_hhmm_12h("22:15") == "10:15 PM"
+
+
+def test_optional_notes_and_reminder_parsers():
+    assert parse_optional_notes_input("", 120) == (0.0, 0)
+    assert parse_optional_notes_input("0", 120) == (0.0, 0)
+    assert parse_optional_notes_input("50%", 120) == (0.5, 60)
+    assert parse_optional_notes_input("30m", 120) == (0.25, 30)
+
+    ist = ZoneInfo("Asia/Kolkata")
+    now = datetime(2026, 12, 21, 14, 0, tzinfo=ist)
+    assert parse_reminder_datetime("", now) is None
+    assert parse_reminder_datetime("off", now) is None
+    rel = parse_reminder_datetime("+30m", now)
+    assert rel is not None and rel.hour == 14 and rel.minute == 30
+    clk = parse_reminder_datetime("7:30 PM", now)
+    assert clk is not None and clk.hour == 19 and clk.minute == 30
+

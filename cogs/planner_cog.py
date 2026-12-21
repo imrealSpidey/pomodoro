@@ -2,17 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
 from typing import TYPE_CHECKING
-from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from db.database import get_study_date_str, utc_now
-from services.duration_parser import format_seconds
-from ui.planner_view import open_planner_for_user
+from db.database import get_study_date_str
+from services.duration_parser import parse_mcq_score
+from services.syllabus import (
+    filter_subject_choices,
+    filter_topic_choices,
+    format_subject_topic,
+    infer_subject_from_topic,
+    normalize_subject,
+)
+from ui.planner_view import PostMcqLoggedView, open_mcq_quick_log, open_planner_for_user
 
 if TYPE_CHECKING:
     from bot import StudyBot
@@ -23,17 +28,14 @@ logger = logging.getLogger(__name__)
 class PlannerCog(commands.Cog):
     def __init__(self, bot: StudyBot):
         self.bot = bot
-        self._sent_dm_keys: set[tuple[int, int, str, str]] = set()
 
     async def cog_load(self) -> None:
-        self.late_reminder_loop.start()
+        self.reminder_and_sleep_loop.start()
         self.checkpoint_loop.start()
-        self.dm_nudge_loop.start()
 
     async def cog_unload(self) -> None:
-        self.late_reminder_loop.cancel()
+        self.reminder_and_sleep_loop.cancel()
         self.checkpoint_loop.cancel()
-        self.dm_nudge_loop.cancel()
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -48,25 +50,25 @@ class PlannerCog(commands.Cog):
             return
         if interaction.user.bot:
             return
-        # If user is already clicking a check-in button or /plan, mark silently to avoid double greeting
         silent = False
-        if interaction.command and interaction.command.name == "plan":
+        if interaction.command and interaction.command.name in ("plan", "mcq"):
             silent = True
         elif interaction.data and isinstance(interaction.data, dict):
             cid = str(interaction.data.get("custom_id", ""))
-            if cid.startswith("checkin:") or cid.startswith("hub:plan"):
+            if cid.startswith("checkin:") or cid.startswith("hub:plan") or cid.startswith("hub:mcq"):
                 silent = True
         asyncio.create_task(self.bot.checkin.maybe_trigger_checkin(interaction.guild, interaction.user, silent=silent))
 
     @tasks.loop(minutes=2)
-    async def late_reminder_loop(self) -> None:
+    async def reminder_and_sleep_loop(self) -> None:
         try:
-            await self.bot.checkin.run_late_reminder_tick()
+            await self.bot.checkin.run_task_reminder_tick()
+            await self.bot.checkin.run_midnight_vc_sleep_sweep()
         except Exception:
-            logger.exception("Error in late_reminder_loop")
+            logger.exception("Error in reminder_and_sleep_loop")
 
-    @late_reminder_loop.before_loop
-    async def _before_late(self) -> None:
+    @reminder_and_sleep_loop.before_loop
+    async def _before_rem_sleep(self) -> None:
         await self.bot.wait_until_ready()
 
     @tasks.loop(minutes=5)
@@ -80,102 +82,147 @@ class PlannerCog(commands.Cog):
     async def _before_cp(self) -> None:
         await self.bot.wait_until_ready()
 
-    @tasks.loop(minutes=5)
-    async def dm_nudge_loop(self) -> None:
-        """Optional opt-in Morning (06:00) and Evening Wind-Down (21:30) DM nudges."""
-        try:
-            now = utc_now()
-            all_gs = await self.bot.db.list_all_guild_settings()
-            for gs in all_gs:
-                guild_id = int(gs["guild_id"])
-                guild = self.bot.get_guild(guild_id)
-                if guild is None:
-                    continue
-                tz = ZoneInfo(gs["timezone"])
-                now_local = now.astimezone(tz)
-                study_date = get_study_date_str(now, tz_name=gs["timezone"], reset_hour=int(gs["day_reset_hour"]))
+    async def _ac_subject(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return [app_commands.Choice(name=s, value=s) for s in filter_subject_choices(current)]
 
-                is_morning_window = now_local.hour == 6 and 0 <= now_local.minute < 10
-                is_winddown_window = now_local.hour == 21 and 30 <= now_local.minute < 40
-                if not (is_morning_window or is_winddown_window):
-                    continue
-
-                if is_morning_window:
-                    users = await self.bot.db.fetchall(
-                        "SELECT user_id FROM user_preferences WHERE morning_dm_enabled = 1"
-                    )
-                    for row in users:
-                        uid = int(row["user_id"])
-                        key = (guild_id, uid, study_date, "morning")
-                        if key in self._sent_dm_keys:
-                            continue
-                        member = guild.get_member(uid)
-                        if member is None or member.bot:
-                            continue
-                        self._sent_dm_keys.add(key)
-                        plan = await self.bot.db.get_daily_plan(guild_id, uid, study_date)
-                        tasks_list = await self.bot.db.get_plan_tasks(int(plan["id"])) if plan else []
-                        pending_cnt = sum(1 for t in tasks_list if t["status"] in ("pending", "in_progress"))
-                        msg = (
-                            f"☀️ **Good morning {member.display_name}!** Ready for a strong study day in **{guild.name}**?\n"
-                            + (
-                                f"You already have **{pending_cnt} task(s)** lined up for `{study_date}`."
-                                if pending_cnt
-                                else f"Run `/plan` in the server to set today's agenda!"
-                            )
-                        )
-                        try:
-                            await member.send(msg)
-                        except (discord.Forbidden, discord.HTTPException):
-                            pass
-
-                if is_winddown_window:
-                    users = await self.bot.db.fetchall(
-                        "SELECT user_id FROM user_preferences WHERE winddown_dm_enabled = 1"
-                    )
-                    for row in users:
-                        uid = int(row["user_id"])
-                        key = (guild_id, uid, study_date, "winddown")
-                        if key in self._sent_dm_keys:
-                            continue
-                        member = guild.get_member(uid)
-                        if member is None or member.bot:
-                            continue
-                        self._sent_dm_keys.add(key)
-                        summary = await self.bot.tracker.get_user_summary(guild_id, uid)
-                        focus_str = format_seconds(summary["totals"]["today_focus_secs"])
-                        plan = await self.bot.db.get_daily_plan(guild_id, uid, study_date)
-                        tasks_list = await self.bot.db.get_plan_tasks(int(plan["id"])) if plan else []
-                        done_cnt = sum(1 for t in tasks_list if t["status"] == "done")
-                        pending_cnt = sum(1 for t in tasks_list if t["status"] in ("pending", "in_progress"))
-                        msg = (
-                            f"🌙 **Evening Wind-Down Recap ({study_date})**\n"
-                            f"• **Focused Today:** {focus_str}\n"
-                            f"• **To-Do Tasks Done:** {done_cnt}/{len(tasks_list)}\n"
-                            + (
-                                f"You still have **{pending_cnt} task(s)** left—if you're tired, open `/plan` and move leftovers to tomorrow so you can get a full 8h sleep!"
-                                if pending_cnt
-                                else "Great discipline today—wrap up cleanly and rest well!"
-                            )
-                        )
-                        try:
-                            await member.send(msg)
-                        except (discord.Forbidden, discord.HTTPException):
-                            pass
-        except Exception:
-            logger.exception("Error in dm_nudge_loop")
-
-    @dm_nudge_loop.before_loop
-    async def _before_dm(self) -> None:
-        await self.bot.wait_until_ready()
+    async def _ac_topic(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        ns = getattr(interaction, "namespace", None)
+        raw_subj = getattr(ns, "subject", None) if ns else None
+        gid = interaction.guild.id if interaction.guild else None
+        topics = await filter_topic_choices(self.bot.db, gid, raw_subj, current)
+        return [app_commands.Choice(name=t[:100], value=t) for t in topics]
 
     @app_commands.command(
         name="plan",
-        description="Build your daily FMG study schedule (Video + Notes, QBank, Revision) and interactive To-Do list.",
+        description="Manage your manual daily study checklist (with optional helpers & 12:00 AM sleep guardrail).",
     )
     @app_commands.guild_only()
     async def cmd_plan(self, interaction: discord.Interaction) -> None:
         await open_planner_for_user(self.bot, interaction)
+
+    @app_commands.command(
+        name="mcq",
+        description="Quickly log MCQs solved & your score per subject/topic for leaderboards.",
+    )
+    @app_commands.describe(
+        subject="Subject (optional — opens guided picker if blank)",
+        topic="Topic / Chapter (supports custom topics)",
+        questions="Total questions solved (e.g. 90)",
+        score="Correct answers, %, or fraction (e.g. 68, 75%, or 68/90)",
+        notes="Optional test/note (e.g. Marrow GT-4)",
+    )
+    @app_commands.autocomplete(subject=_ac_subject, topic=_ac_topic)
+    @app_commands.guild_only()
+    async def cmd_mcq(
+        self,
+        interaction: discord.Interaction,
+        subject: app_commands.Range[str, 1, 80] | None = None,
+        topic: app_commands.Range[str, 1, 80] | None = None,
+        questions: app_commands.Range[int, 1, 2000] | None = None,
+        score: app_commands.Range[str, 1, 15] | None = None,
+        notes: app_commands.Range[str, 1, 120] | None = None,
+    ) -> None:
+        if interaction.guild is None:
+            return
+
+        if questions is not None and score is not None:
+            try:
+                total_q, correct_q, pct = parse_mcq_score(score, questions)
+            except ValueError as exc:
+                await interaction.response.send_message(f"⚠️ {exc}", ephemeral=True)
+                return
+
+            prefs = await self.bot.db.get_user_prefs(interaction.user.id)
+            clean_topic = topic.strip()[:80] if (topic and topic.strip()) else None
+            if subject and subject.strip():
+                canon_subj = normalize_subject(subject) or subject.strip()[:80]
+            elif clean_topic:
+                canon_subj = infer_subject_from_topic(clean_topic) or (
+                    normalize_subject(prefs.get("last_subject")) or prefs.get("last_subject") or "General / Mixed"
+                )
+            else:
+                canon_subj = normalize_subject(prefs.get("last_subject")) or prefs.get("last_subject") or "General / Mixed"
+
+            if clean_topic:
+                clean_topic, _ = await self.bot.db.add_or_use_custom_topic(
+                    interaction.guild.id, canon_subj, clean_topic, interaction.user.id
+                )
+
+            gs = await self.bot.db.get_guild_settings(interaction.guild.id)
+            study_date = get_study_date_str(tz_name=gs["timezone"], reset_hour=int(gs["day_reset_hour"]))
+            res = await self.bot.db.insert_mcq_result(
+                guild_id=interaction.guild.id,
+                user_id=interaction.user.id,
+                plan_task_id=None,
+                study_date=study_date,
+                subject=canon_subj,
+                topic=clean_topic,
+                module_count=1,
+                total_questions=total_q,
+                correct_answers=correct_q,
+                accuracy_pct=pct,
+                notes=notes.strip() if notes else None,
+            )
+            await self.bot.db.update_user_prefs(interaction.user.id, last_subject=canon_subj, last_topic=clean_topic)
+            subj_lbl = format_subject_topic(res.get("subject"), res.get("topic"))
+            embed = discord.Embed(
+                title="🎯 MCQ Result Logged!",
+                description=(
+                    f"**Topic:** {subj_lbl}\n"
+                    f"**Score:** **{res['correct_answers']}/{res['total_questions']} ({res['accuracy_pct']}%)**"
+                    + (f"\n**Note:** {res['notes']}" if res.get("notes") else "")
+                ),
+                colour=discord.Colour.green(),
+            )
+            view = PostMcqLoggedView(self.bot, interaction.guild.id, interaction.user.id, res, return_to_planner=False)
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+            return
+
+        if subject and subject.strip():
+            from ui.modals import McqScoreModal
+
+            canon_subj = normalize_subject(subject) or subject.strip()[:80]
+            clean_topic = topic.strip()[:80] if (topic and topic.strip()) else None
+            if clean_topic:
+                clean_topic, _ = await self.bot.db.add_or_use_custom_topic(
+                    interaction.guild.id, canon_subj, clean_topic, interaction.user.id
+                )
+
+            async def _after_modal(sub_inter: discord.Interaction, res: dict) -> None:
+                subj_lbl = format_subject_topic(res.get("subject"), res.get("topic"))
+                embed = discord.Embed(
+                    title="🎯 MCQ Result Logged!",
+                    description=(
+                        f"**Topic:** {subj_lbl}\n"
+                        f"**Score:** **{res['correct_answers']}/{res['total_questions']} ({res['accuracy_pct']}%)**"
+                        + (f"\n**Note:** {res['notes']}" if res.get("notes") else "")
+                    ),
+                    colour=discord.Colour.green(),
+                )
+                v = PostMcqLoggedView(self.bot, interaction.guild.id, interaction.user.id, res, return_to_planner=False)
+                await sub_inter.response.send_message(embed=embed, view=v, ephemeral=True)
+
+            await interaction.response.send_modal(
+                McqScoreModal(
+                    self.bot,
+                    interaction.guild.id,
+                    subject=canon_subj,
+                    topic=clean_topic,
+                    prefill_mcqs=questions,
+                    on_logged=_after_modal,
+                )
+            )
+            return
+
+        await open_mcq_quick_log(self.bot, interaction, return_to_planner=False)
 
 
 async def setup(bot: StudyBot) -> None:

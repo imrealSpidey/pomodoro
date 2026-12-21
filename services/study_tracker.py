@@ -13,6 +13,7 @@ from db.database import (
     parse_iso_utc,
     utc_now,
 )
+from services.syllabus import normalize_subject, normalize_topic_key
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +119,7 @@ class StudyTracker:
         room_state: str,
         linked_task_id: int | None = None,
         subject_override: str | None = None,
+        topic_override: str | None = None,
     ) -> None:
         """Schedule a debounced session start for a member joining a tracked VC."""
         key = (guild_id, user_id)
@@ -147,6 +149,7 @@ class StudyTracker:
                         pt.get("linked_task_id") if pt is not None else None
                     )
                     subj = subject_override if subject_override is not None else prefs.get("last_subject")
+                    topic = topic_override if topic_override is not None else prefs.get("last_topic")
                     now_iso = utc_now().isoformat()
                     await self.db.upsert_active_session(
                         guild_id=guild_id,
@@ -158,6 +161,7 @@ class StudyTracker:
                         focus_secs=0,
                         break_secs=0,
                         subject_tag=subj,
+                        topic_tag=topic,
                         linked_task_id=eff_task_id,
                     )
             except asyncio.CancelledError:
@@ -308,6 +312,7 @@ class StudyTracker:
                 focus_secs=s_focus,
                 break_secs=s_break,
                 subject_tag=session.get("subject_tag"),
+                topic_tag=session.get("topic_tag"),
                 linked_task_id=linked_tid,
                 allocated_focus_secs=s_focus if linked_tid is not None else 0,
             )
@@ -356,6 +361,7 @@ class StudyTracker:
                     focus_secs=0,
                     break_secs=0,
                     subject_tag=prefs.get("last_subject"),
+                    topic_tag=prefs.get("last_topic"),
                     linked_task_id=None,
                 )
 
@@ -364,12 +370,15 @@ class StudyTracker:
         guild_id: int,
         user_id: int,
         subject: str | None,
+        topic: str | None = None,
         linked_task_id: int | None = None,
         at_utc: datetime | None = None,
         credit_existing_focus: bool = False,
     ) -> None:
-        clean = subject.strip()[:40] if subject else None
-        await self.db.update_user_prefs(user_id, last_subject=clean)
+        raw_s = " ".join(subject.strip().split()) if subject else ""
+        clean = ((normalize_subject(raw_s) or raw_s)[:80]) if raw_s else None
+        clean_topic = (" ".join(topic.strip().split())[:80]) if (topic and topic.strip()) else None
+        await self.db.update_user_prefs(user_id, last_subject=clean, last_topic=clean_topic)
         now = at_utc or utc_now()
         async with self._lock:
             session = await self.db.get_active_session(guild_id, user_id)
@@ -377,6 +386,9 @@ class StudyTracker:
                 stage = await self._get_live_stage_for_session(session)
                 old_task_id = int(session["linked_task_id"]) if session.get("linked_task_id") else None
                 new_task_id = int(linked_task_id) if linked_task_id is not None else None
+                old_subj = session.get("subject_tag")
+                old_topic = session.get("topic_tag")
+
                 if old_task_id is None and new_task_id is not None and credit_existing_focus:
                     focus_secs, break_secs = await self._flush_session_delta_unlocked(session, stage, now)
                     if focus_secs > 0:
@@ -385,14 +397,15 @@ class StudyTracker:
                         guild_id,
                         user_id,
                         subject_tag=clean,
+                        topic_tag=clean_topic,
                         linked_task_id=new_task_id,
                         last_checkpoint_at=now.isoformat(),
                         last_stage_state=stage,
                         focus_secs=focus_secs,
                         break_secs=break_secs,
                     )
-                elif old_task_id != new_task_id:
-                    # Flush & close previous segment cleanly so task/unlinked logs never bleed together
+                elif old_task_id != new_task_id or (old_subj or None) != clean or (old_topic or None) != clean_topic:
+                    # Flush & close previous segment cleanly so task/subject/topic logs never bleed together
                     cid = int(session["channel_id"])
                     await self._close_session_row(session, now)
                     await self.db.upsert_active_session(
@@ -405,6 +418,7 @@ class StudyTracker:
                         focus_secs=0,
                         break_secs=0,
                         subject_tag=clean,
+                        topic_tag=clean_topic,
                         linked_task_id=new_task_id,
                     )
                 else:
@@ -413,6 +427,7 @@ class StudyTracker:
                         guild_id,
                         user_id,
                         subject_tag=clean,
+                        topic_tag=clean_topic,
                         linked_task_id=new_task_id,
                         last_checkpoint_at=now.isoformat(),
                         last_stage_state=stage,
@@ -462,6 +477,7 @@ class StudyTracker:
                 stage = await self._get_live_stage_for_session(session)
                 cid = int(session["channel_id"])
                 subj = session.get("subject_tag")
+                topic_tag = session.get("topic_tag")
                 await self._close_session_row(session, now)
                 await self.db.upsert_active_session(
                     guild_id=guild_id,
@@ -473,6 +489,7 @@ class StudyTracker:
                     focus_secs=0,
                     break_secs=0,
                     subject_tag=subj,
+                    topic_tag=topic_tag,
                     linked_task_id=None,
                 )
 
@@ -485,14 +502,31 @@ class StudyTracker:
                 await self.db.update_plan_task(int(task_id), status="in_progress")
         return allocated
 
-    async def get_live_focus_by_user(self, guild_id: int, at_utc: datetime | None = None) -> dict[int, int]:
+    async def get_live_focus_by_user(
+        self,
+        guild_id: int,
+        at_utc: datetime | None = None,
+        subject: str | None = None,
+        topic: str | None = None,
+    ) -> dict[int, int]:
         """Return currently accruing (unflushed) focus seconds per user in the guild."""
         now = at_utc or utc_now()
         sessions = await self.db.get_all_active_sessions()
+        target_subj = (normalize_subject(subject) or subject.strip()) if subject else None
+        target_topic_key = normalize_topic_key(topic) if topic else None
         result: dict[int, int] = {}
         for s in sessions:
             if int(s["guild_id"]) != guild_id:
                 continue
+            if target_subj is not None:
+                raw_s = (s.get("subject_tag") or "").strip()
+                row_subj = normalize_subject(raw_s) or (raw_s if raw_s else None)
+                if row_subj is None or row_subj.lower() != target_subj.lower():
+                    continue
+            if target_topic_key is not None:
+                row_t = normalize_topic_key(str(s.get("topic_tag") or ""))
+                if row_t != target_topic_key:
+                    continue
             stage = await self._get_live_stage_for_session(s)
             last_cp = parse_iso_utc(s["last_checkpoint_at"]) or now
             extra = max(0, int((now - last_cp).total_seconds())) if stage == "focus" else 0
@@ -515,6 +549,7 @@ class StudyTracker:
         return {
             "channel_id": int(s["channel_id"]),
             "subject_tag": s.get("subject_tag"),
+            "topic_tag": s.get("topic_tag"),
             "linked_task_id": s.get("linked_task_id"),
             "stage": stage,
             "focus_secs": focus_secs,
@@ -526,6 +561,8 @@ class StudyTracker:
         self,
         guild_id: int,
         category: str,  # 'today' | 'week' | 'total'
+        subject: str | None = None,
+        topic: str | None = None,
     ) -> list[dict]:
         gs = await self.db.get_guild_settings(guild_id)
         tz_name = gs["timezone"]
@@ -535,15 +572,15 @@ class StudyTracker:
         week_start, week_end = get_week_bounds(today_obj)
 
         if category == "today":
-            rows = await self.db.get_focus_leaderboard(guild_id, today_str, today_str)
+            rows = await self.db.get_focus_leaderboard(guild_id, today_str, today_str, subject=subject, topic=topic)
         elif category == "week":
-            rows = await self.db.get_focus_leaderboard(guild_id, week_start, week_end)
+            rows = await self.db.get_focus_leaderboard(guild_id, week_start, week_end, subject=subject, topic=topic)
         else:
-            rows = await self.db.get_focus_leaderboard(guild_id)
+            rows = await self.db.get_focus_leaderboard(guild_id, subject=subject, topic=topic)
 
         totals: dict[int, int] = {int(r["user_id"]): int(r["focus_secs"]) for r in rows}
         names: dict[int, str | None] = {int(r["user_id"]): r.get("display_name") for r in rows}
-        live_map = await self.get_live_focus_by_user(guild_id)
+        live_map = await self.get_live_focus_by_user(guild_id, subject=subject, topic=topic)
         for uid, live_secs in live_map.items():
             totals[uid] = totals.get(uid, 0) + live_secs
             if uid not in names:
@@ -578,8 +615,9 @@ class StudyTracker:
 
         daily_rows = await self.db.get_user_daily_breakdown(guild_id, user_id, week_start, week_end)
         subject_rows = await self.db.get_user_subject_breakdown(guild_id, user_id, week_start, week_end)
+        topic_rows = await self.db.get_user_topic_breakdown(guild_id, user_id, week_start, week_end)
 
-        # Merge live subject & today into breakdowns
+        # Merge live subject, topic & today into breakdowns
         if live and live["focus_secs"] > 0:
             found_day = False
             for r in daily_rows:
@@ -590,7 +628,8 @@ class StudyTracker:
             if not found_day:
                 daily_rows.append({"study_date": today_str, "focus_secs": live["focus_secs"], "break_secs": live["break_secs"]})
 
-            subj = (live.get("subject_tag") or "").strip() or "General Study"
+            raw_s = (live.get("subject_tag") or "").strip()
+            subj = (normalize_subject(raw_s) or raw_s) if raw_s else "Free / Untagged"
             found_subj = False
             for r in subject_rows:
                 if r["subject"] == subj:
@@ -601,6 +640,17 @@ class StudyTracker:
                 subject_rows.append({"subject": subj, "focus_secs": live["focus_secs"]})
             subject_rows.sort(key=lambda r: r["focus_secs"], reverse=True)
 
+            live_topic = (live.get("topic_tag") or "").strip() or None
+            found_topic = False
+            for r in topic_rows:
+                if r["subject"] == subj and r.get("topic") == live_topic:
+                    r["focus_secs"] += live["focus_secs"]
+                    found_topic = True
+                    break
+            if not found_topic:
+                topic_rows.append({"subject": subj, "topic": live_topic, "focus_secs": live["focus_secs"]})
+            topic_rows.sort(key=lambda r: r["focus_secs"], reverse=True)
+
         return {
             "today_date": today_str,
             "week_start": week_start,
@@ -608,5 +658,6 @@ class StudyTracker:
             "totals": totals,
             "daily_rows": daily_rows,
             "subject_rows": subject_rows,
+            "topic_rows": topic_rows,
             "live": live,
         }
