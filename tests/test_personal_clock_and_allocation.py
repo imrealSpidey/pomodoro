@@ -145,7 +145,10 @@ async def test_auto_free_study_starts_without_members_intent_and_renders_clock_c
         prompt_msg = next((m for m in vc.sent_messages if m.id == int(pt_initial["prompt_msg_id"])), None)
         assert prompt_msg is not None
 
-        await asyncio.sleep(0.18)
+        for _ in range(25):
+            if prompt_msg.edits:
+                break
+            await asyncio.sleep(0.05)
 
         pt = await bot.db.get_personal_timer(1, 77)
         assert pt is not None
@@ -404,3 +407,60 @@ async def test_allocate_view_and_planner_banner_wiring(tmp_path: Path):
                     cids.append(cid)
             assert all(cnt <= 5 for cnt in row_counts.values())
             assert len(cids) == len(set(cids))
+
+
+@pytest.mark.asyncio
+async def test_study_hall_vc_join_autostart_and_clock_card_fallback(tmp_path: Path):
+    cfg = Config(
+        discord_token="dummy",
+        db_path=tmp_path / "vc_join.db",
+        default_timezone="Asia/Kolkata",
+        dev_guild_id=None,
+    )
+    bot = StudyBot(cfg)
+    async with bot:
+        await bot.db.connect()
+        bot.tracker.join_debounce_secs = 0
+        bot.personal.auto_start_delay_secs = 0
+        await bot.load_extension("cogs.pomodoro_cog")
+        cog = bot.get_cog("PomodoroCog")
+        assert cog is not None
+
+        guild = _FakeGuild()
+        vc = _make_fake_vc(555, guild, name="Study Hall")
+        guild.channels[555] = vc
+        member = _FakeMember(88, guild, display_name="Dr. Kabir")
+        member.voice = SimpleNamespace(channel=vc, self_video=False)
+        vc.members = [member]
+
+        await bot.db.create_room(555, 1, "Study Hall", timer_mode="individual", is_temporary=False)
+        await cog.on_voice_state_update(  # type: ignore[union-attr]
+            member,  # type: ignore[arg-type]
+            SimpleNamespace(channel=None, self_video=False),  # type: ignore[arg-type]
+            SimpleNamespace(channel=vc, self_video=False),  # type: ignore[arg-type]
+        )
+        await asyncio.sleep(0.3)
+
+        pt = await bot.db.get_personal_timer(1, 88)
+        assert pt is not None
+        assert pt["state"] == "focus"
+        prompt_msg = vc.sent_messages[0]
+        assert any("FOCUS" in (e["embed"].title or "") for e in prompt_msg.edits)
+
+        # Simulate deleted prompt message + Attach Files Forbidden: refresh must repost embed-only clock card!
+        vc.sent_messages.clear()
+
+        async def _send_no_files(content=None, *, embed=None, view=None, file=None, allowed_mentions=None):
+            if file is not None:
+                raise discord.Forbidden(MagicMock(status=403), "Cannot attach files")
+            msg_id = 9500 + len(vc.sent_messages)
+            m = _FakeMessage(vc, msg_id, content=content, embed=embed, view=view, file=None)
+            vc.sent_messages.append(m)
+            return m
+
+        vc.send = _send_no_files
+        await bot.personal.refresh_personal_clock(1, 88, pt=pt, allow_repost=True)
+        updated_pt = await bot.db.get_personal_timer(1, 88)
+        assert updated_pt is not None
+        assert int(updated_pt["prompt_msg_id"]) == 9500
+        assert any("FOCUS" in (m.embed.title or "") for m in vc.sent_messages)

@@ -118,6 +118,13 @@ class PomodoroCog(commands.Cog):
                             await self.bot.personal.handle_member_joined(member, after.channel)
                         else:
                             await self.bot.engine.handle_member_joined_room(after.channel)
+                    else:
+                        logger.debug(
+                            "Member %s joined unregistered VC %s (%s); run /setup to attach a Pomodoro timer.",
+                            member.id,
+                            after.channel.name,
+                            after.channel.id,
+                        )
             except Exception:
                 logger.exception("Error handling voice join for %s in %s", member.id, after.channel.id)
 

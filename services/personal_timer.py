@@ -268,7 +268,7 @@ class PersonalTimerEngine:
                 if pending_tasks:
                     lines = []
                     for t in pending_tasks[:4]:
-                        done_s = int(t.get("logged_focus_secs", 0)) // 60
+                        done_s = int(t.get("logged_focus_secs") or 0) // 60
                         if task_is_timed(t):
                             rem_str = format_minutes(int(t["remaining_mins"]))
                             prog = f" • `{format_minutes(done_s)} done`" if done_s > 0 else ""
@@ -287,7 +287,7 @@ class PersonalTimerEngine:
                     desc = (
                         f"Welcome to **{channel.name}**, {member.mention}!\n"
                         f"Your personal **{focus_m}/{short_m}m** Pomodoro clock starts automatically <t:{int(auto_at.timestamp())}:R>.\n"
-                        f"Want to track a To-Do plan for today? Tap **🗓️ Open My /plan** anytime!"
+                        f"Want to track a To-Do plan for today? Tap **📋 Open My /plan** anytime!"
                     )
 
                 prompt_embed = discord.Embed(
@@ -296,16 +296,32 @@ class PersonalTimerEngine:
                     colour=discord.Colour.blurple(),
                 )
                 view = self.join_prompt_view_factory(guild_id, user_id, pending_tasks, channel_id)
+                sent = None
                 try:
                     sent = await target.send(content=member.mention, embed=prompt_embed, view=view)
+                except (discord.Forbidden, discord.HTTPException) as exc:
+                    logger.warning(
+                        "Failed sending join prompt for user %s to channel %s (%s); trying fallback target",
+                        user_id,
+                        getattr(target, "id", None),
+                        exc,
+                    )
+                    fb = await self._resolve_fallback_target(guild_id, user_id, primary_id=getattr(target, "id", None))
+                    if fb is not None:
+                        try:
+                            sent = await fb.send(content=member.mention, embed=prompt_embed, view=view)
+                            target = fb
+                        except (discord.Forbidden, discord.HTTPException) as fb_exc:
+                            logger.warning("Fallback join prompt also failed for user %s: %s", user_id, fb_exc)
+
+                if sent is not None:
+                    ch_resolved_id = getattr(target, "id", None) or getattr(getattr(sent, "channel", None), "id", None)
                     await self.db.update_personal_timer(
                         guild_id,
                         user_id,
                         prompt_msg_id=sent.id,
-                        prompt_channel_id=getattr(target, "id", None),
+                        prompt_channel_id=ch_resolved_id,
                     )
-                except (discord.Forbidden, discord.HTTPException):
-                    pass
 
         self._schedule_auto_free_start(guild_id, user_id, channel_id)
         await self.refresh_room_roster(channel_id, repost=False)
@@ -515,37 +531,126 @@ class PersonalTimerEngine:
         )
         return {"embed": embed, "file": file_obj, "view": view}
 
+    async def _resolve_fallback_target(
+        self,
+        guild_id: int,
+        user_id: int,
+        primary_id: int | None = None,
+    ) -> discord.abc.Messageable | None:
+        """Fallback destination if sending personal prompt/clock to the VC text chat fails."""
+        gs = await self.db.get_guild_settings(guild_id)
+        hub_cid = gs.get("planner_channel_id")
+        if hub_cid and int(hub_cid) != primary_id:
+            ch = await self._resolve_message_channel(int(hub_cid), guild_id=guild_id)
+            if ch is not None:
+                return ch
+        return await self._resolve_member(guild_id, user_id)
+
+    async def _send_fresh_personal_clock(
+        self,
+        ch: discord.abc.Messageable,
+        guild_id: int,
+        user_id: int,
+        payload: dict[str, Any],
+    ) -> bool:
+        kwargs: dict[str, Any] = {
+            "content": f"<@{user_id}>",
+            "embed": payload["embed"],
+            "view": payload["view"],
+        }
+        if payload.get("file") is not None:
+            kwargs["file"] = payload["file"]
+        try:
+            sent = await ch.send(**kwargs)  # type: ignore[attr-defined]
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            if payload.get("file") is None:
+                logger.warning("Could not post personal clock card in channel %s: %s", getattr(ch, "id", None), exc)
+                return False
+            # Retry without image attachment in case Attach Files permission is disabled
+            embed_no_img = payload["embed"].copy()
+            embed_no_img.set_image(url=None)
+            try:
+                sent = await ch.send(
+                    content=f"<@{user_id}>",
+                    embed=embed_no_img,
+                    view=payload["view"],
+                )
+            except (discord.Forbidden, discord.HTTPException) as exc2:
+                logger.warning("Could not post fallback embed clock card in channel %s: %s", getattr(ch, "id", None), exc2)
+                return False
+        ch_resolved_id = getattr(ch, "id", None) or getattr(getattr(sent, "channel", None), "id", None)
+        await self.db.update_personal_timer(
+            guild_id,
+            user_id,
+            prompt_msg_id=sent.id,
+            prompt_channel_id=ch_resolved_id,
+        )
+        return True
+
     async def refresh_personal_clock(
         self,
         guild_id: int,
         user_id: int,
         pt: dict[str, Any] | None = None,
+        *,
+        allow_repost: bool = False,
     ) -> None:
         if pt is None:
             pt = await self.db.get_personal_timer(guild_id, user_id)
         if pt is None:
             return
-        msg_id = pt.get("prompt_msg_id")
-        ch_id = pt.get("prompt_channel_id")
-        if not msg_id or not ch_id:
-            return
-        ch = await self._resolve_message_channel(int(ch_id), guild_id=guild_id)
-        if ch is None:
-            return
         payload = await self.build_personal_clock_payload(guild_id, user_id, pt=pt)
         if payload is None:
             return
-        try:
-            msg = await ch.fetch_message(int(msg_id))  # type: ignore[attr-defined]
-            attachments = [payload["file"]] if payload["file"] else []
-            await msg.edit(
-                content=f"<@{user_id}>",
-                embed=payload["embed"],
-                attachments=attachments,
-                view=payload["view"],
-            )
-        except Exception:
-            pass
+
+        msg_id = pt.get("prompt_msg_id")
+        ch_id = pt.get("prompt_channel_id")
+        if msg_id and ch_id:
+            ch = await self._resolve_message_channel(int(ch_id), guild_id=guild_id)
+            if ch is not None:
+                try:
+                    msg = await ch.fetch_message(int(msg_id))  # type: ignore[attr-defined]
+                    attachments = [payload["file"]] if payload.get("file") else []
+                    try:
+                        await msg.edit(
+                            content=f"<@{user_id}>",
+                            embed=payload["embed"],
+                            attachments=attachments,
+                            view=payload["view"],
+                        )
+                        return
+                    except (discord.Forbidden, discord.HTTPException) as exc:
+                        if attachments:
+                            embed_no_img = payload["embed"].copy()
+                            embed_no_img.set_image(url=None)
+                            await msg.edit(
+                                content=f"<@{user_id}>",
+                                embed=embed_no_img,
+                                attachments=[],
+                                view=payload["view"],
+                            )
+                            return
+                        raise exc
+                except discord.NotFound:
+                    logger.debug("Personal clock message %s missing for user %s", msg_id, user_id)
+                except (discord.Forbidden, discord.HTTPException) as exc:
+                    logger.warning(
+                        "Failed updating personal clock message %s for user %s (%s)",
+                        msg_id,
+                        user_id,
+                        exc,
+                    )
+
+        if not allow_repost:
+            return
+
+        room = await self.db.get_room(int(pt["channel_id"]))
+        target = await self._resolve_notification_target(room) if room else None
+        if target is not None and await self._send_fresh_personal_clock(target, guild_id, user_id, payload):
+            return
+        fb = await self._resolve_fallback_target(guild_id, user_id, primary_id=getattr(target, "id", None))
+        if fb is not None:
+            await self._send_fresh_personal_clock(fb, guild_id, user_id, payload)
 
     async def _update_prompt_started(
         self,
@@ -553,7 +658,12 @@ class PersonalTimerEngine:
         task: dict[str, Any] | None,
         ends_at: datetime,
     ) -> None:
-        await self.refresh_personal_clock(int(pt["guild_id"]), int(pt["user_id"]), pt=pt)
+        await self.refresh_personal_clock(
+            int(pt["guild_id"]),
+            int(pt["user_id"]),
+            pt=pt,
+            allow_repost=True,
+        )
 
     async def start_user_focus(
         self,
@@ -918,6 +1028,8 @@ class PersonalTimerEngine:
                     await self._advance_user_stage(gid, uid, force=True)
                 else:
                     self._schedule_user_stage_wait(gid, uid, cid, ends_at)
+                    if not pt.get("prompt_msg_id"):
+                        await self.refresh_personal_clock(gid, uid, pt=pt, allow_repost=True)
             elif pt["state"] == "idle":
                 self._schedule_auto_free_start(gid, uid, cid)
 
@@ -939,7 +1051,7 @@ class PersonalTimerEngine:
                     prefs = await self.db.get_user_prefs(uid)
                     now_s = utc_now()
                     f_m = int(prefs.get("pomo_focus_mins", 50))
-                    await self.db.upsert_personal_timer(
+                    created_pt = await self.db.upsert_personal_timer(
                         guild_id=gid,
                         user_id=uid,
                         channel_id=cid,
@@ -952,6 +1064,7 @@ class PersonalTimerEngine:
                         stage_ends_at=(now_s + timedelta(minutes=f_m)).isoformat(),
                     )
                     self._schedule_user_stage_wait(gid, uid, cid, now_s + timedelta(minutes=f_m))
+                    await self.refresh_personal_clock(gid, uid, pt=created_pt, allow_repost=True)
             await self.refresh_room_roster(cid, repost=False)
 
     async def build_roster_payload(self, room: dict[str, Any]) -> dict[str, Any]:
